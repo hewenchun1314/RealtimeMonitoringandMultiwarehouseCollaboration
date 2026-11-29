@@ -1,0 +1,15 @@
+{
+  "attempt_id": "3ee0b5b7edd7415e91601156183c0077",
+  "phase": "verify",
+  "deadline_at": "2026-11-29T08:59:10.065661+00:00",
+  "receipt_path": "E:\\RealtimeMonitoringandMultiwarehouseCollaboration\\undefined\\runner\\qa-e2e-readback\\3ee0b5b7edd7415e91601156183c0077\\verify\\result.json",
+  "stdout_path": "E:\\RealtimeMonitoringandMultiwarehouseCollaboration\\undefined\\runner\\qa-e2e-readback\\3ee0b5b7edd7415e91601156183c0077\\verify\\stdout.log",
+  "stderr_path": "E:\\RealtimeMonitoringandMultiwarehouseCollaboration\\undefined\\runner\\qa-e2e-readback\\3ee0b5b7edd7415e91601156183c0077\\verify\\stderr.log",
+  "mechanism": "windows_job_object",
+  "working_directory": "E:\\RealtimeMonitoringandMultiwarehouseCollaboration",
+  "job_host": "wenchun",
+  "supervisor_pid": 41192,
+  "launcher_pid": 17112,
+  "launch_timestamp": "2026-11-29T07:36:00.761472+00:00",
+  "worker_started": false
+}
