@@ -1,6 +1,7 @@
 """Project deployment settings and the ledger contract for release receipts."""
 
 import re
+from pathlib import Path
 from urllib.parse import urlsplit
 
 
@@ -9,7 +10,14 @@ FRONTEND_DEPLOY_STAGE = 'frontend.deploy'
 DEPLOY_STAGES = (DEPLOY_STAGE, FRONTEND_DEPLOY_STAGE)
 GIT_PUSH_STAGES = ('backend.push', 'frontend.push')
 WORKER_STAGES = (*DEPLOY_STAGES, *GIT_PUSH_STAGES)
-FRONTEND_PROFILE = 'zentao-ai-development'
+LEGACY_FRONTEND_TOOLCHAIN = {
+    'directory': '../customized-release',
+    'profile': 'zentao-ai-development',
+    'bundle_script': 'bundle-build.cjs',
+    'patch_script': 'patch_image_html_dirs.py',
+    'manifest': 'aggregation-platform-bundle.manifest.cjs',
+    'branches': 'aggregation-platform-branches.cjs',
+}
 TARGET_FIELDS = {
     'registry': r'[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?',
     'image_repository': r'[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)+',
@@ -27,6 +35,22 @@ TAG = re.compile(r'[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?/[a-z0-9][a-z0-9._/-]*:[a-
 
 def frontend_release_config(config):
     return config['development'].get('frontend_bundle', {}).get('deployment', {})
+
+
+def frontend_toolchain(release):
+    return {**LEGACY_FRONTEND_TOOLCHAIN, **release.get('toolchain', {})}
+
+
+def backend_packaging(service, settings):
+    release = settings.get('deployment', {})
+    legacy_smart_geo = 'packaging' not in release and service == 'smart-geo'
+    return {
+        'version_file': 'publish-version.txt',
+        'artifact_glob': 'smart-geo-server/target/*.jar' if legacy_smart_geo else 'target/*.jar',
+        'dockerfile': 'Dockerfile',
+        'required_dependencies': ['tet-common-java'] if legacy_smart_geo else [],
+        **release.get('packaging', {}),
+    }
 
 
 def validate_rancher_target(target, field):
@@ -102,6 +126,17 @@ def validate_frontend_release(config):
         raise ValueError('frontend_bundle.deployment.base_image must pin the repository digest')
     if release.get('platform') not in ('linux/amd64', 'linux/arm64'):
         raise ValueError('frontend_bundle.deployment.platform is invalid')
+    tooling = release.get('toolchain', {})
+    if not isinstance(tooling, dict) or ('toolchain' in release and tooling.keys() != LEGACY_FRONTEND_TOOLCHAIN.keys()):
+        raise ValueError('frontend_bundle.deployment.toolchain must contain all toolchain settings')
+    for key, value in frontend_toolchain(release).items():
+        if not isinstance(value, str) or not value.strip() or '\x00' in value:
+            raise ValueError(f'frontend_bundle.deployment.toolchain.{key} must be a non-empty string')
+        if key == 'directory':
+            continue
+        pattern = r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}' if key == 'profile' else r'[A-Za-z0-9][A-Za-z0-9._-]*'
+        if not re.fullmatch(pattern, value):
+            raise ValueError(f'frontend_bundle.deployment.toolchain.{key} is invalid')
     if 'rancher' in release:
         validate_rancher_target(release['rancher'], 'frontend_bundle.deployment.rancher')
 
@@ -134,8 +169,22 @@ def validate_configured_targets(config):
                 not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', key) or not isinstance(sha, str)
                 or not COMMIT.fullmatch(sha) for key, sha in dependencies.items()):
             raise ValueError(f'{field}.build_dependencies must pin module names to Git SHAs')
-        if service == 'smart-geo' and 'tet-common-java' not in dependencies:
-            raise ValueError(f'{field}.build_dependencies must pin tet-common-java')
+        packaging = release.get('packaging', {})
+        if not isinstance(packaging, dict) or packaging.keys() - {
+                'version_file', 'version_key', 'artifact_glob', 'dockerfile', 'required_dependencies'}:
+            raise ValueError(f'{field}.packaging must contain supported settings')
+        packaging = backend_packaging(service, settings)
+        for key in ('version_file', 'artifact_glob', 'dockerfile'):
+            value = packaging[key]
+            if (not isinstance(value, str) or not value.strip() or '\x00' in value
+                    or Path(value).is_absolute() or '..' in Path(value).parts):
+                raise ValueError(f'{field}.packaging.{key} must stay within the checkout')
+        if 'version_key' in packaging and (not isinstance(packaging['version_key'], str)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', packaging['version_key'])):
+            raise ValueError(f'{field}.packaging.version_key is invalid')
+        required = packaging['required_dependencies']
+        if not isinstance(required, list) or any(not isinstance(key, str) or key not in dependencies for key in required):
+            raise ValueError(f'{field}.build_dependencies must pin all required packaging modules')
         selected = release.get('target')
         if not isinstance(selected, str) or selected not in targets:
             raise ValueError(f'{field}.target must name a configured deployment target')

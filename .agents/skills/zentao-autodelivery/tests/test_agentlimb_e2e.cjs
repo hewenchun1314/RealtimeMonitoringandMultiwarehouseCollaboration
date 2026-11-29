@@ -17,6 +17,24 @@ const profile = {
   checks: [{ name: 'wells', text: '井列表' }],
 };
 
+test('project selectors identify login and work area elements', async () => {
+  let url;
+  const expressions = [];
+  const browser = {
+    async navigate(value) { url = value; },
+    async evaluate(expression) {
+      expressions.push(expression);
+      if (expression.includes('workArea:')) return { url, workArea: 'QA' };
+      return true;
+    },
+  };
+  await checkPage(browser, { ...profile, selectors: {
+    username: '#project-username', password: '#project-password', work_area_label: '#project-area',
+  } });
+  assert.ok(expressions.some(expression =>
+    ['#project-username', '#project-password', '#project-area'].every(selector => expression.includes(selector))));
+});
+
 test('an unavailable test profile never opens a tab', async () => {
   const calls = [];
   const call = async name => {

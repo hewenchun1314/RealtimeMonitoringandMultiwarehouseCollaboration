@@ -114,10 +114,22 @@ function composedMatches(selector) {
   return [...matches];
 }
 
-function pageState(username = '') {
-  const user = composedMatches('.login-form-wrapper .large-username input')[0];
-  const password = composedMatches('.login-form-wrapper input[type=password]')[0];
-  const workArea = composedMatches('.work-area-selector .selector-trigger .label, .header-wrapper .project-name')[0];
+const LEGACY_SELECTORS = {
+  username: '.login-form-wrapper .large-username input',
+  password: '.login-form-wrapper input[type=password]',
+  submit: '.login-form-wrapper .large-button',
+  work_area_label: '.work-area-selector .selector-trigger .label, .header-wrapper .project-name',
+  work_area_table: '.work-area-list-wrapper .el-table__body',
+  work_area_row: '.work-area-list-wrapper .el-table__body tbody tr td:first-child span',
+  work_area_selected_row: '.work-area-list-wrapper tr.current-row td:first-child span',
+  work_area_trigger: '.work-area-selector .selector-trigger',
+  work_area_item: '.work-area-selector-dropdown [role="menuitem"]',
+};
+
+function pageState(username, selectors) {
+  const user = composedMatches(selectors.username)[0];
+  const password = composedMatches(selectors.password)[0];
+  const workArea = composedMatches(selectors.work_area_label)[0];
   return { url: location.href, login: Boolean(password),
     autofilled: Boolean(user?.value === username && password?.value && username),
     workArea: workArea?.textContent.trim() };
@@ -189,12 +201,13 @@ function loadedLaunch(proof, expectedGateway) {
 
 async function checkPage(browser, options, scenario) {
   const { baseUrl, loginPath, platformPath, entryPath, workArea, username, checks, resources, postMerge, launchProof } = options;
+  const selectors = { ...LEGACY_SELECTORS, ...options.selectors };
   if (!launchProof && !checks?.length) throw new Blocked('test-data-profile');
   const platform = new URL(platformPath, baseUrl).href;
   const login = new URL(loginPath, baseUrl).href;
   const entry = new URL(entryPath, baseUrl).href;
   const evaluate = expression => browser.evaluate(`(() => { const composedMatches = ${composedMatches}; return (${expression}); })()`);
-  const inspect = () => evaluate(`(${pageState})(${JSON.stringify(username)})`);
+  const inspect = () => evaluate(`(${pageState})(${JSON.stringify(username)}, ${JSON.stringify(selectors)})`);
   const click = async selector => {
     const clicked = await evaluate(`(() => { const target = composedMatches(${JSON.stringify(selector)})[0]; if (!target) return false; target.click(); return true; })()`);
     return clicked;
@@ -207,7 +220,7 @@ async function checkPage(browser, options, scenario) {
     await until(async () => {
       const state = await inspect();
       if (state.url === areaPage && !state.login) {
-        return evaluate("composedMatches('.work-area-list-wrapper .el-table__body').length > 0");
+        return evaluate(`composedMatches(${JSON.stringify(selectors.work_area_table)}).length > 0`);
       }
       if (state.login && state.url === login && !submitted) {
         if (!state.autofilled) {
@@ -217,8 +230,8 @@ async function checkPage(browser, options, scenario) {
           if (credentials.username !== username || !credentials.password) throw new Blocked('waiting-login');
           const filled = await evaluate(`(() => {
             if (location.href !== ${JSON.stringify(login)}) return false;
-            const user = composedMatches('.login-form-wrapper .large-username input')[0];
-            const password = composedMatches('.login-form-wrapper input[type=password]')[0];
+            const user = composedMatches(${JSON.stringify(selectors.username)})[0];
+            const password = composedMatches(${JSON.stringify(selectors.password)})[0];
             if (!user || !password) return false;
             for (const [field, value] of [[user,${JSON.stringify(username)}],[password,${JSON.stringify(credentials.password)}]]) {
               field.value = value;
@@ -228,18 +241,18 @@ async function checkPage(browser, options, scenario) {
           })()`).catch(() => false);
           if (!filled) return false;
         }
-        submitted = await click('.login-form-wrapper .large-button');
+        submitted = await click(selectors.submit);
       } else if (!state.login && state.url === platform && !redirected) {
         redirected = true;
         await browser.navigate(areaPage);
       }
       return false;
     }, 'waiting-login', undefined, 30000);
-    const rowName = '.work-area-list-wrapper .el-table__body tbody tr td:first-child span';
+    const rowName = selectors.work_area_row;
     const match = `(${exactText})(${JSON.stringify(rowName)},${JSON.stringify(workArea)})`;
     await until(() => evaluate(`(() => { const node = ${match}; if (!node) return false; node.click(); return true; })()`),
       'work-area', 'work-area-row');
-    await until(() => evaluate(`Boolean((${exactText})('.work-area-list-wrapper tr.current-row td:first-child span',${JSON.stringify(workArea)}))`),
+    await until(() => evaluate(`Boolean((${exactText})(${JSON.stringify(selectors.work_area_selected_row)},${JSON.stringify(workArea)}))`),
       'work-area', 'work-area-selection');
     // ResizeObserver-backed lists can initialize at height zero in a background tab.
     if (scenario && browser.activate && await browser.evaluate('document.visibilityState') === 'hidden') {
@@ -256,7 +269,7 @@ async function checkPage(browser, options, scenario) {
       session = await inspect();
       if (session.url === entry && !session.login && (!workArea || session.workArea)) return true;
       if (session.url === login && session.autofilled && !submitted) {
-        submitted = await click('.login-form-wrapper .large-button');
+        submitted = await click(selectors.submit);
       } else if (session.url === platform && !session.login && !returnedToEntry) {
         returnedToEntry = true;
         await browser.navigate(entry);
@@ -276,8 +289,8 @@ async function checkPage(browser, options, scenario) {
     await until(async () => (await inspect()).workArea === workArea, 'work-area', 'business-page-work-area');
   } else if (workArea && session.workArea !== workArea) {
     await browser.navigate(platform);
-    await until(() => click('.work-area-selector .selector-trigger'), 'work-area', 'work-area-trigger');
-    const item = `(${exactText})('.work-area-selector-dropdown [role="menuitem"]',${JSON.stringify(workArea)})`;
+    await until(() => click(selectors.work_area_trigger), 'work-area', 'work-area-trigger');
+    const item = `(${exactText})(${JSON.stringify(selectors.work_area_item)},${JSON.stringify(workArea)})`;
     await until(() => evaluate(`Boolean(${item})`), 'work-area', 'work-area-menu');
     await evaluate(`(() => { ${item}.click(); return true; })()`);
     await until(async () => (await inspect()).workArea === workArea, 'work-area', 'work-area-selection');

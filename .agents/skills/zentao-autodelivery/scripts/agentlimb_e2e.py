@@ -76,6 +76,12 @@ def browser_options(config, args):
         'workArea': profile.get('work_area') or e2e['default_work_area']['name'], 'checks': checks,
         'username': e2e['login'].get('username', ''),
     }
+    selectors = e2e.get('selectors', {})
+    if (not isinstance(selectors, dict) or any(not isinstance(value, str) or not value.strip()
+                                                 for value in selectors.values())):
+        raise ValueError('E2E selectors must be non-empty strings')
+    if selectors:
+        options['selectors'] = selectors
     if e2e.get('work_area_path'):
         options['workAreaPath'] = relative_url(e2e['work_area_path'])
         options['loginFile'] = str(LOCAL_DIRECTORY / 'e2e-login.json')

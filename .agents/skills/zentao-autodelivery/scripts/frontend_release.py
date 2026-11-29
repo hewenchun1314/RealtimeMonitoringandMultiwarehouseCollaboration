@@ -12,7 +12,7 @@ import tempfile
 
 from runtime_paths import LOCAL_DIRECTORY
 from backend_deploy import DeploymentError, Kubernetes, command, remote_image, required_digest
-from deploy_state import COMMIT, FRONTEND_PROFILE, TAG
+from deploy_state import COMMIT, LEGACY_FRONTEND_TOOLCHAIN, TAG, frontend_toolchain
 from rancher_mcp import RancherMcpError, current_image, update_and_verify
 from stage_runner import write_json
 
@@ -82,16 +82,18 @@ def synchronize_branch(root, branch, sha, *, allow_push=True):
 
 def verify_toolchain(request):
     tools = Path(request['release_dir'])
-    for name in ('bundle-build.cjs', 'patch_image_html_dirs.py'):
+    tooling = frontend_toolchain(request['settings'])
+    for name in (tooling['bundle_script'], tooling['patch_script'], tooling['manifest'], tooling['branches']):
         if not (tools / name).is_file():
-            raise DeploymentError(f'customized-release 缺少 {name}')
+            raise DeploymentError(f'前端项目打包工具缺少 {name}')
     script = (
-        "const m=require('./aggregation-platform-bundle.manifest.cjs');"
-        "const b=require('./aggregation-platform-branches.cjs')[process.argv[1]];"
+        "const m=require('./'+process.argv[2]);"
+        "const b=require('./'+process.argv[3])[process.argv[1]];"
         "console.log(JSON.stringify(Object.fromEntries(m.apps.filter(a=>b?.[a.key])"
         ".map(a=>[a.key,{branch:b[a.key],path:a.localDir}]))));"
     )
-    mappings = json.loads(command('node', '-e', script, FRONTEND_PROFILE, cwd=tools, timeout=30).stdout)
+    mappings = json.loads(command('node', '-e', script, tooling['profile'],
+                                  tooling['manifest'], tooling['branches'], cwd=tools, timeout=30).stdout)
     for key, app in request['applications'].items():
         if mappings.get(key) != {'branch': app['branch'], 'path': app['path']}:
             raise DeploymentError(f'{key} 的发布分支或应用目录与打包清单不一致')
@@ -123,15 +125,21 @@ def build_archive(request, folder):
                                       settings['base_image']).stdout.strip())
     command('docker', 'save', '--output', str(base), base_id)
     bundle = Path(request['release_dir'])
-    argv = ['node', str(bundle / 'bundle-build.cjs'), '--env', FRONTEND_PROFILE,
+    tooling = frontend_toolchain(settings)
+    argv = ['node', str(bundle / tooling['bundle_script']), '--env', tooling['profile'],
             '--repo-root', str(repo_root), '--apps', ','.join(sorted(request['applications'])),
             '--non-interactive', '--skip-checkout', '--skip-pull', '--skip-preselect-fetch',
             '--no-cache', '--install', '--no-push', '--image-tar', str(base),
             '--image-tar-out', str(archive), '--out', str(folder / 'bundle')]
+    if 'toolchain' in settings:
+        argv.extend(['--branches', str(bundle / tooling['branches'])])
+        for key, flag in (('manifest', '--manifest'), ('patch_script', '--patch-script')):
+            if tooling[key] != LEGACY_FRONTEND_TOOLCHAIN[key]:
+                argv.extend([flag, str(bundle / tooling[key])])
     env = {**os.environ, 'npm_config_cache': str(LOCAL_DIRECTORY / 'npm-cache')}
     result = subprocess.run(argv, cwd=bundle, env=env, stdin=subprocess.DEVNULL, check=False)
     if result.returncode:
-        raise DeploymentError(f'customized-release 构建失败 (exit {result.returncode})')
+        raise DeploymentError(f'前端项目打包失败 (exit {result.returncode})')
     return archive
 
 
@@ -149,7 +157,7 @@ def tag_for(request):
     versions = {key: app['sha'] for key, app in request['applications'].items()}
     source = [request['marker'], settings['base_image'], settings['platform'], versions]
     fingerprint = sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()[:24]
-    return f'{settings["image_repository"]}:{fingerprint}-{FRONTEND_PROFILE}'
+    return f'{settings["image_repository"]}:{fingerprint}-{frontend_toolchain(settings)["profile"]}'
 
 
 def release_base(settings, saved, kube=None):

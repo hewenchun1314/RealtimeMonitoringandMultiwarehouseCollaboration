@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 
+from deploy_state import backend_packaging
 from runtime_paths import LOCAL_DIRECTORY
 from service_runtime import command_args
 
@@ -58,18 +59,22 @@ def image_tag(request):
     if (not re.fullmatch(r'[a-z0-9.-]+(?::[0-9]+)?', registry)
             or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]*(?:/[a-z0-9][a-z0-9_.-]*)*', repository)):
         raise DeploymentError('Invalid configured registry or image repository')
-    service = repository.rsplit('/', 1)[-1]
-    versions = Path(request['backend_root']) / 'publish-version.txt'
+    packaging = backend_packaging(request['service'], request['service_config'])
+    service = packaging.get('version_key', repository.rsplit('/', 1)[-1])
+    root = Path(request['backend_root']).resolve()
+    versions = (root / packaging['version_file']).resolve()
+    if not versions.is_relative_to(root):
+        raise DeploymentError('The project version file must stay inside the backend workspace')
     entries = {}
     for line in versions.read_text(encoding='utf-8-sig').splitlines():
         line = line.strip()
         if line and not line.startswith('#'):
             name, separator, value = line.partition('=')
             if not separator or name in entries or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)*', value):
-                raise DeploymentError('Invalid publish-version.txt')
+                raise DeploymentError(f'Invalid project version file: {versions.name}')
             entries[name] = value
     if service not in entries:
-        raise DeploymentError('Image repository is missing from publish-version.txt')
+        raise DeploymentError(f'Version key is missing from {versions.name}: {service}')
     count = int(command('git', '-C', request['repository'], 'rev-list', '--count', sha).stdout.strip())
     if count < 1:
         raise DeploymentError('Merged commit history is empty')
@@ -91,12 +96,11 @@ def build_workspace(request, temporary):
     dependencies = request.get('build_dependencies', {})
     worktree = temporary / source.name
     checkout(source, request['sha'], worktree)
+    packaging = backend_packaging(request['service'], request['service_config'])
+    if any(module not in dependencies for module in packaging['required_dependencies']):
+        raise DeploymentError('Required packaging modules must be pinned to Git SHAs')
     if not dependencies:
-        if request['service'] == 'smart-geo':
-            raise DeploymentError('Smart-Geo requires the pinned tet-common-java reactor dependency')
         return worktree, worktree
-    if request['service'] == 'smart-geo' and 'tet-common-java' not in dependencies:
-        raise DeploymentError('Smart-Geo requires the pinned tet-common-java reactor dependency')
     backend_root = Path(request['backend_root'])
     for module, sha in sorted(dependencies.items()):
         if not re.fullmatch(r'[a-zA-Z0-9_.-]+', module) or module in ('.', '..', source.name):
@@ -141,8 +145,8 @@ def build_image(request, tag):
         if not args or args[0] not in ('mvn', 'mvn.cmd') or not set(args) & {'package', 'verify', 'install'}:
             raise DeploymentError('The publisher requires a configured Maven packaging command')
         command(*args, cwd=reactor)
-        pattern = target.get('artifact_glob', 'smart-geo-server/target/*.jar'
-                             if request['service'] == 'smart-geo' else 'target/*.jar')
+        packaging = backend_packaging(request['service'], request['service_config'])
+        pattern = target.get('artifact_glob', packaging['artifact_glob'])
         if Path(pattern).is_absolute() or '..' in Path(pattern).parts:
             raise DeploymentError('Packaging artifact pattern must remain inside the checkout')
         artifacts = [file for file in worktree.glob(pattern) if file.is_file()
@@ -153,8 +157,8 @@ def build_image(request, tag):
         artifact = context / artifacts[0].relative_to(worktree)
         artifact.parent.mkdir(parents=True)
         copy2(artifacts[0], artifact)
-        dockerfile = worktree / 'Dockerfile'
-        if dockerfile.is_symlink() or not dockerfile.is_file():
+        dockerfile = worktree / packaging['dockerfile']
+        if dockerfile.is_symlink() or not dockerfile.is_file() or not dockerfile.resolve().is_relative_to(worktree):
             raise DeploymentError('The checkout must contain a regular Dockerfile')
         copy2(dockerfile, context / 'Dockerfile')
         command('docker', 'buildx', 'build', '--platform', platform, '--load', '--tag', tag,

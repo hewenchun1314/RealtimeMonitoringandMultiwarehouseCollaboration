@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from delivery_scope import route_stages
 from deploy_control import deployment_action
-from frontend_release import DeploymentError, publish, read_remote, release_base, tag_for
+from frontend_release import DeploymentError, build_archive, publish, read_remote, release_base, tag_for
 from ledger import Ledger, encode, transaction
 from execution import attempt_start
 from frontend_release_runner import run_frontend_release
@@ -20,6 +20,50 @@ from worker import dispatch_work_item
 
 
 class FrontendRouteTests(unittest.TestCase):
+    def test_project_release_profile_controls_image_tag(self):
+        request = {
+            'marker': 'fixture',
+            'applications': {'app': {'sha': 'a' * 40}},
+            'settings': {
+                'base_image': 'registry.example/team/web@sha256:' + 'b' * 64,
+                'image_repository': 'registry.example/team/web',
+                'platform': 'linux/amd64',
+                'toolchain': {'profile': 'another-project'},
+            },
+        }
+        self.assertTrue(tag_for(request).endswith('-another-project'))
+
+    def test_build_uses_the_same_project_files_as_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            settings = {'platform': 'linux/amd64', 'base_image': 'fixture',
+                        'toolchain': {'manifest': 'project-apps.cjs', 'branches': 'project-branches.cjs',
+                                      'patch_script': 'project-patch.py'}}
+            with patch('frontend_release.command',
+                       return_value=SimpleNamespace(stdout='sha256:' + 'a' * 64)), \
+                    patch('frontend_release.subprocess.run', return_value=SimpleNamespace(returncode=0)) as run:
+                build_archive({'settings': settings, 'applications': {}, 'release_dir': tmp}, folder)
+            argv = run.call_args.args[0]
+            for flag, filename in (('--manifest', 'project-apps.cjs'), ('--branches', 'project-branches.cjs'),
+                                   ('--patch-script', 'project-patch.py')):
+                self.assertIn(flag, argv)
+                self.assertEqual(argv[argv.index(flag) + 1], str(folder / filename))
+
+    def test_default_project_files_work_with_older_bundle_builder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            settings = {'platform': 'linux/amd64', 'base_image': 'fixture',
+                        'toolchain': {'manifest': 'aggregation-platform-bundle.manifest.cjs',
+                                      'patch_script': 'patch_image_html_dirs.py'}}
+            with patch('frontend_release.command',
+                       return_value=SimpleNamespace(stdout='sha256:' + 'a' * 64)), \
+                    patch('frontend_release.subprocess.run', return_value=SimpleNamespace(returncode=0)) as run:
+                build_archive({'settings': settings, 'applications': {}, 'release_dir': tmp}, folder)
+            argv = run.call_args.args[0]
+            self.assertIn('--branches', argv)
+            self.assertNotIn('--manifest', argv)
+            self.assertNotIn('--patch-script', argv)
+
     def test_frontend_release_follows_integration_in_both_frontend_routes(self):
         for scope in ('frontend_only', 'fullstack', 'backend_only'):
             with self.subTest(scope=scope):

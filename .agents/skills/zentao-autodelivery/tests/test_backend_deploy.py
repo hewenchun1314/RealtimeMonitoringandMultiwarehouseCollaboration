@@ -43,6 +43,15 @@ class BackendDeployTests(unittest.TestCase):
             self.assertEqual(deploy.image_tag(self.request), IMAGE)
         self.assertEqual(command.call_args.args[-2:], ('--count', SHA))
 
+    def test_project_version_file_and_key_control_image_tag(self):
+        (self.root / 'release-versions.txt').write_text('runtime=2\n', encoding='utf-8')
+        self.request['service_config']['deployment'] = {'packaging': {
+            'version_file': 'release-versions.txt', 'version_key': 'runtime',
+        }}
+        with patch.object(deploy, 'command', return_value=Mock(stdout='237\n', returncode=0)):
+            self.assertEqual(deploy.image_tag(self.request),
+                             'registry.example:6443/internalrd/smart-geo-srv:2.2.37')
+
     def test_http_checks_exact_commit(self):
         response = Mock(status=200)
         response.read.return_value = json.dumps({'git': {'commit': {'id': SHA}}}).encode()

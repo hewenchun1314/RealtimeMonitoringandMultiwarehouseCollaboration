@@ -111,7 +111,13 @@ def _active_job(marker, database, config_path):
         e2e = admitted.get('e2e', {})
         frontend_key = e2e.get('workspace')
         workspace = admitted.get('workspaces', {}).get(frontend_key)
-        config_current = (bool(workspace) and e2e.get('enabled', True) and config.get('e2e') == e2e
+        live_e2e = config.get('e2e')
+        admitted_e2e = e2e
+        # Page selectors belong to the attempt snapshot. The live check still protects endpoints and credentials.
+        if isinstance(live_e2e, dict):
+            live_e2e = {key: value for key, value in live_e2e.items() if key != 'selectors'}
+            admitted_e2e = {key: value for key, value in e2e.items() if key != 'selectors'}
+        config_current = (bool(workspace) and e2e.get('enabled', True) and live_e2e == admitted_e2e
                           and config.get('workspaces', {}).get(frontend_key) == workspace)
         return SimpleNamespace(folder=folder, item_root=item_root, attempt_id=trial['attempt_id'],
                                request_id=item['request_id'], chat_id=item['chat_id'], deadline=deadline,

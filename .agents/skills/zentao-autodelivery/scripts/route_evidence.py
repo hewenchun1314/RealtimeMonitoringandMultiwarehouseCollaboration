@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from branch_check import git, planned_applications
 from browser_profile import browser_runner
-from deploy_state import (COMMIT, DEPLOY_STAGE, DIGEST, FRONTEND_DEPLOY_STAGE, FRONTEND_PROFILE, GIT_PUSH_STAGES, TAG,
+from deploy_state import (COMMIT, DEPLOY_STAGE, DIGEST, FRONTEND_DEPLOY_STAGE, GIT_PUSH_STAGES, TAG, frontend_toolchain,
                           configured_targets, deployed_receipt_matches, frontend_release_config,
                           rollout_matches, release_verification)
 from route_execution import (blocked_tasks, contract_revision_pending, get_split, handoff_tasks,
@@ -486,7 +486,7 @@ def validate_success(store, item, stage, evidence, *, task_blockers=None):
                 or not all(isinstance(sha, str) and COMMIT.fullmatch(sha) for sha in remote.values())
                 or not isinstance(image, str) or not TAG.fullmatch(image)
                 or image.rsplit(':', 1)[0] != repository
-                or not image.endswith('-' + FRONTEND_PROFILE)
+                or not image.endswith('-' + frontend_toolchain(settings)['profile'])
                 or evidence.get('status') != 'published'
                 or not all(isinstance(digest, str) and DIGEST.fullmatch(digest) for digest in digests)):
             return '前端镜像发布需要逐仓版本、停服及 Harbor 摘要回执'

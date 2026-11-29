@@ -13,3 +13,5 @@
 在 `.agents/zentao-project.json` 的 `development.frontend_bundle.deployment` 设置 `image_repository`、`platform` 与 `base_image`。基础镜像填写可信的 `仓库@sha256:…`，配置 `rancher` 时该值用于只读查询模板原镜像。当前目标为 `internalrd/cnooced-suite-web`。默认 `image_mode=build`，续跑需要限定使用已有发布回执时可改为 `reuse`。前端阶段时限可由 `development.step_timeout_minutes["frontend.deploy"]` 配置。
 
 部署主机需要当前工作区的 `aggregation-platform-4`、本机 `customized-release` 及其禅道分支映射、Git 凭据、Node.js、Python、Docker 和 Harbor 凭据。工单的逐仓、镜像、停止及 Rancher 证据保存在 `items/<marker>/frontend-releases/`。
+
+项目在 `development.frontend_bundle.deployment.toolchain` 配置工具目录、发布环境和输入文件。默认清单和补丁脚本沿用构建器已有的入口。使用自定义清单或补丁脚本时，构建器须支持 `--manifest` 和 `--patch-script`。使用现有的 `customized-release` 构建器时，在该工具目录应用[兼容补丁](customized-release-toolchain.patch)即可启用这两个参数。预检和构建使用同一份分支映射。

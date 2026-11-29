@@ -7,7 +7,8 @@ from pathlib import Path
 from backend_dependencies import backend_services, writable_dependencies
 from branch_check import valid_target
 from deploy_state import (COMMIT, DEPLOY_STAGE, FRONTEND_DEPLOY_STAGE, GIT_PUSH_STAGES, TAG, WORKER_STAGES,
-                          deployed_receipt_matches, frontend_release_config, project_services, release_locks, target_key)
+                          backend_packaging, deployed_receipt_matches, frontend_release_config, frontend_toolchain,
+                          project_services, release_locks, target_key)
 from execution import active_attempt, attempt_finish, attempt_seed, attempt_start, execution_matches, repair_advance
 from frontend_delivery import acquire_slot, delivery_stage
 from ledger import Ledger, item_identity, message, transaction, validate_config
@@ -58,6 +59,7 @@ def release_requests(store, item, directory):
         if (not current_release.get('enabled')
                 or target != current_release.get('targets', {}).get(release['target'])
                 or release.get('build_dependencies', {}) != current_release.get('build_dependencies', {})
+                or backend_packaging(key, service) != backend_packaging(key, live)
                 or any(service[field] != live.get(field) for field in ('repository', 'branch', 'build_command'))):
             return {}, skipped, None, f'{key} 的部署目标或构建授权已变更'
         repository = (backend_root / service['repository']).resolve()
@@ -90,7 +92,9 @@ def frontend_request(store, item, directory):
     if live.get('image_mode') == 'reuse':
         approved['image_mode'] = 'reuse'
     source = (directory / config['workspaces']['frontend']).resolve()
-    if (not settings.get('enabled') or approved != live
+    tooling = frontend_toolchain(settings)
+    if (not settings.get('enabled') or {**approved, 'toolchain': tooling}
+            != {**live, 'toolchain': frontend_toolchain(live)}
             or source != (directory / store.config.get('workspaces', {}).get('frontend', '.')).resolve()):
         raise ValueError('前端镜像发布或前端工作区授权已变更')
     route, steps = read_history(store, item)
@@ -129,7 +133,7 @@ def frontend_request(store, item, directory):
         raise ValueError('前端发布应用必须映射到不同仓库')
     return {'marker': item['marker'], 'settings': approved, 'applications': applications,
             'git_push_verified': 'frontend.push' in route['stages'],
-            'release_dir': str(directory.parent / 'customized-release')}
+            'release_dir': str((directory / tooling['directory']).resolve())}
 
 
 def push_location(config, directory, side, key):

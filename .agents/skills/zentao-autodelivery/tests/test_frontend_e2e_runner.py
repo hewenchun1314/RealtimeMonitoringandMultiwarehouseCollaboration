@@ -68,6 +68,26 @@ class FrontendHostTests(unittest.TestCase):
     def run_host(self):
         return runner.run_frontend_e2e(self.marker, self.database, self.config, self.root)
 
+    def test_legacy_snapshot_can_finish_after_project_adds_selectors(self):
+        self.request()
+        config = json.loads(self.config.read_text('utf-8'))
+        config['e2e']['selectors'] = {'submit': '#project-login'}
+        self.config.write_text(json.dumps(config), encoding='utf-8')
+        job = runner._active_job(self.marker, self.database, self.config)
+        self.assertTrue(job.config_current)
+        self.assertNotIn('selectors', job.e2e)
+
+    def test_snapshot_keeps_its_selectors_if_the_live_block_is_removed(self):
+        self.request()
+        config = json.loads(self.config.read_text('utf-8'))
+        selectors = {'submit': '#existing-test-submit'}
+        config['e2e']['selectors'] = selectors
+        with closing(sqlite3.connect(self.database)) as conn, conn:
+            conn.execute('UPDATE work_items SET config_snapshot=?', (json.dumps(config),))
+        job = runner._active_job(self.marker, self.database, self.config)
+        self.assertTrue(job.config_current)
+        self.assertEqual(job.e2e['selectors'], selectors)
+
     def test_new_item_host_builds_inputs_from_one_business_scenario(self):
         with closing(sqlite3.connect(self.database)) as conn, conn:
             cfg = json.loads(self.config.read_text('utf-8'))

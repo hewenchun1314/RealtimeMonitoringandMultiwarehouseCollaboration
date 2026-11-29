@@ -63,6 +63,14 @@
       "deployment": {
         "enabled": true,
         "image_mode": "build",
+        "toolchain": {
+          "directory": "../customized-release",
+          "profile": "zentao-ai-development",
+          "bundle_script": "bundle-build.cjs",
+          "patch_script": "patch_image_html_dirs.py",
+          "manifest": "aggregation-platform-bundle.manifest.cjs",
+          "branches": "aggregation-platform-branches.cjs"
+        },
         "image_repository": "hzhub.tracyenergy.cn:6443/internalrd/tet-micro-data-pool-web-new",
         "base_image": "hzhub.tracyenergy.cn:6443/internalrd/tet-micro-data-pool-web-new@sha256:f7016bb60da56ef4e188f62d63d7e9bec72746122a8595c039acf6a468c0d09b",
         "platform": "linux/amd64",
@@ -147,6 +155,12 @@
           "deployment": {
             "enabled": true,
             "target": "internalrd-test",
+            "packaging": {
+              "version_file": "publish-version.txt",
+              "artifact_glob": "smart-geo-server/target/*.jar",
+              "dockerfile": "Dockerfile",
+              "required_dependencies": ["tet-common-java"]
+            },
             "build_dependencies": {
               "tet-common-java": "d2b889fa0199b6c4fc947adbc790e7c282193e29",
               "model-manage-srv": "91c48c29ef379947d45e23a9744ac2d1fa7d3f28"
@@ -258,6 +272,17 @@
     "platform_entry_path": "/aggregation-platform/sso/home-page/platform",
     "source_origins": ["http://10.10.4.140:31111"],
     "work_area_path": "/aggregation-platform/sso/home-page/work-area",
+    "selectors": {
+      "username": ".login-form-wrapper .large-username input",
+      "password": ".login-form-wrapper input[type=password]",
+      "submit": ".login-form-wrapper .large-button",
+      "work_area_label": ".work-area-selector .selector-trigger .label, .header-wrapper .project-name",
+      "work_area_table": ".work-area-list-wrapper .el-table__body",
+      "work_area_row": ".work-area-list-wrapper .el-table__body tbody tr td:first-child span",
+      "work_area_selected_row": ".work-area-list-wrapper tr.current-row td:first-child span",
+      "work_area_trigger": ".work-area-selector .selector-trigger",
+      "work_area_item": ".work-area-selector-dropdown [role=\"menuitem\"]"
+    },
     "playwright": {
       "intake_gate": false,
       "preflight_origin": "http://localhost:5000",
