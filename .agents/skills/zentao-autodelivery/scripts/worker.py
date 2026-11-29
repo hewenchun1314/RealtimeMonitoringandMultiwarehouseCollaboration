@@ -103,6 +103,9 @@ def worker_prompt(operation, item):
     binding = {'item': identity, 'request_id': item['request_id'], 'chat_id': item['chat_id']}
     source_context = ''
     admitted = json.loads(item['config_snapshot'] or '{}')
+    from browser_profile import browser_runner
+    runner = browser_runner(admitted.get('e2e', {}))
+    evidence_key = 'browser_receipt' if runner == 'playwright' else 'agentlimb_receipt'
     if admitted.get('zentao', {}).get('scope_mode') == 'project_or_product':
         with closing(sqlite3.connect(DATABASE_PATH.as_uri() + '?mode=ro', uri=True)) as conn:
             source = conn.execute('SELECT source FROM work_item_sources WHERE item_seq=?', (item['seq'],)).fetchone()
@@ -134,7 +137,7 @@ def worker_prompt(operation, item):
         '按 references/branches.md 组织逐文件协调，取得解决内容和复验依据，以新事件提交 resolutions。'
         '读到 integration_retry_required 表示原工作区已恢复，立即在同一 integration 阶段用新事件续办。'
         f'{e2e_request}'
-        '宿主执行后从同一目录的 agentlimb.json 读取实际结果，再登记账本原尝试。'
+        f'宿主执行后读取回执路径或同一目录的 {runner}.json，以 evidence.{evidence_key} 登记账本原尝试。'
         '若返回 frontend_delivery_busy，结束本轮等待当前交付单完成。'
         '沙箱内只编辑、构建、测试及只读 Git 核验；禁止自行 fetch、worktree add、commit、checkout 或 merge，禁止跳过原有 hooks。'
         '若阶段回执带 bug_intake_required，主会话按步骤指引直接核对并登记 Bug 的仓库与验收条件。'

@@ -495,7 +495,8 @@ def attempt_finish(store, item, data, branches_verified=False, config_directory=
         reason = host_e2e_blocker_error(item, attempt_id, evidence, config_directory, outcome, store=store)
         if reason:
             return message('evidence_required', reason=reason)
-    if stage == 'frontend.e2e' and phase == 'verify' and (finished or repair_required) and config.get('e2e', {}).get('agentlimb'):
+    if (stage == 'frontend.e2e' and phase == 'verify' and (finished or repair_required)
+            and ('agentlimb' in config.get('e2e', {}) or config.get('e2e', {}).get('runner') == 'playwright')):
         expected = 'passed' if finished else 'failed'
         reason = agentlimb_receipt_error(store, item, attempt_id, evidence, expected, config_directory)
         if reason:

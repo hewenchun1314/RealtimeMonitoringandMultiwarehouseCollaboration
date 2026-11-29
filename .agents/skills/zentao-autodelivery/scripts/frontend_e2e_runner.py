@@ -1,4 +1,4 @@
-"""Coordinate a fixed host AgentLimb run for a post-merge attempt."""
+"""Coordinate a fixed host browser run for a post-merge attempt."""
 
 from contextlib import closing
 from datetime import datetime
@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit, urlunsplit
 
 from ledger import Ledger, message
+from browser_profile import browser_config, browser_runner
 from material_sync_runner import checkout_lock, read_json, recover_proof
 from merged_e2e_sources import remove_committed_sources
 from route_execution import get_split
@@ -120,7 +121,7 @@ def _active_job(marker, database, config_path):
 
 def pending_frontend_e2e(marker, database, config_path):
     job = _active_job(marker, database, config_path)
-    if not job or (job.folder / 'agentlimb.json').is_file():
+    if not job or (job.folder / (browser_runner(job.e2e) + '.json')).is_file():
         return message('host_e2e_not_pending')
     return message('host_e2e_pending', attempt_id=job.attempt_id)
 
@@ -158,7 +159,7 @@ def _command(marker, job, stage_root):
     if not isinstance(data, dict) or data.keys() != expected or data['attempt_id'] != job.attempt_id:
         raise ValueError('Invalid fixed host E2E request')
     scenario = _json_input(job.item_root, data['scenario'])
-    preferred_origin = job.e2e.get('agentlimb', {}).get('preflight_origin', '')
+    preferred_origin = browser_config(job.e2e).get('preflight_origin', '')
     base = preferred_origin if job.automatic else data['base_url']
     if not isinstance(base, str) or '\\' in base or any(char.isspace() for char in base):
         raise ValueError('Use a configured local origin')
@@ -245,8 +246,9 @@ def _write_receipt(path, value):
 
 
 def _report(marker, job, check, proof=None):
-    receipt = job.folder / 'agentlimb.json'
-    result = {**check, 'runner': 'agentlimb', 'marker': marker, 'attempt_id': job.attempt_id}
+    runner = browser_runner(job.e2e)
+    receipt = job.folder / (runner + '.json')
+    result = {**check, 'runner': runner, 'marker': marker, 'attempt_id': job.attempt_id}
     if proof:
         result['host_run'] = {key: proof[key] for key in ('receipt_path', 'outcome', 'stop_confirmed', 'stop_evidence')}
     _write_receipt(receipt, result)
@@ -258,7 +260,7 @@ def run_frontend_e2e(marker, database, config_path, project_root):
         if not acquired:
             return message('host_e2e_busy')
         job = _active_job(marker, database, config_path)
-        if not job or (job.folder / 'agentlimb.json').is_file():
+        if not job or (job.folder / (browser_runner(job.e2e) + '.json')).is_file():
             return message('host_e2e_not_pending')
         stage_root = job.folder / 'host-run'
         stage_folder = stage_root / job.attempt_id / HOST_PHASE
@@ -289,7 +291,7 @@ def run_frontend_e2e(marker, database, config_path, project_root):
         check = read_json(Path(proof['stdout_path'])) or {}
         if proof['outcome'] == 'timed_out':
             check = {'status': 'blocked', 'stage': 'host-timeout'}
-        elif (check.get('runner') != 'agentlimb' or check.get('status') not in ('passed', 'failed', 'blocked')
+        elif (check.get('runner') != browser_runner(job.e2e) or check.get('status') not in ('passed', 'failed', 'blocked')
               or (check.get('status') == 'passed' and proof['outcome'] != 'success')
               or (check.get('status') in ('passed', 'failed')
                   and (check.get('marker'), check.get('attempt_id')) != (marker, job.attempt_id))):

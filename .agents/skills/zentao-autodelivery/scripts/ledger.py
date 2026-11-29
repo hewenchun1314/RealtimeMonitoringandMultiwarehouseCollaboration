@@ -284,7 +284,11 @@ def validate_config(config):
             raise ValueError('e2e.startup_ports must contain unique local TCP ports')
         from service_runtime import command_args
         command_args(e2e.get('start_command'))
-        require_mapping(e2e.get('agentlimb'), 'e2e.agentlimb')
+        from browser_profile import browser_runner
+        runner = browser_runner(e2e)
+        browser = require_mapping(e2e.get(runner), f'e2e.{runner}')
+        if type(browser.get('intake_gate', False)) is not bool:
+            raise ValueError(f'e2e.{runner}.intake_gate must be a boolean')
     if 'agentlimb' in e2e:
         browser = require_mapping(e2e['agentlimb'], 'e2e.agentlimb')
         require_text(browser.get('browser'), 'e2e.agentlimb.browser')

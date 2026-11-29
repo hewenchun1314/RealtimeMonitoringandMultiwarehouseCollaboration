@@ -234,10 +234,17 @@
   "e2e": {
     "enabled": true,
     "after_integration": true,
+    "runner": "playwright",
     "startup_ports": [5000, 5001, 5004, 5006, 5010, 5150, 30001, 30042, 30043, 30044, 30046, 30047, 30049, 30102, 30103, 30105, 30112],
     "workspace": "frontend",
     "start_command": ["npm", "run", "serve-shell-hub", "--gateway=http://10.10.4.140:31111/"],
     "startup_routes": {
+      "/aggregation-platform/shell-hub/data-overview/gas-profile": {
+        "aggregation-platform": ["serve", 5000],
+        "sso": ["serve", 5150],
+        "shell-hub": ["dev", 5010],
+        "cooperation": ["serve", 5006]
+      },
       "/aggregation-platform/shell-hub/data-preprocessing?preprocessingTab=crossplot": {
         "aggregation-platform": ["serve", 5000],
         "sso": ["serve", 5150],
@@ -247,11 +254,11 @@
       }
     },
     "ready_url": null,
+    "startup_readiness_paths": {"5006": "/cooperation/"},
     "platform_entry_path": "/aggregation-platform/sso/home-page/platform",
     "source_origins": ["http://10.10.4.140:31111"],
     "work_area_path": "/aggregation-platform/sso/home-page/work-area",
-    "agentlimb": {
-      "browser": "Profile-744b45",
+    "playwright": {
       "intake_gate": false,
       "preflight_origin": "http://localhost:5000",
       "preflight_entry_path": "/aggregation-platform/shell-hub/data-overview",
@@ -301,7 +308,7 @@
       "enabled": "true 执行前端页面验收，false 跳过页面验收并继续合回。缺省为 true。仅对新领取工单生效，已领取工单沿用原配置快照。",
       "workspace / start_command": "前端页面验收使用的工作区键，以及启动本单前端服务的命令参数。",
       "ready_url / platform_entry_path": "ready_url 可指定前端服务地址；为 null 时从启动输出或现有页面确认。platform_entry_path 是登录后进入平台的页面路径。",
-      "agentlimb": "browser 是此工作区在 AgentLimb 中指定的 Chrome 配置 ID 或名称。intake_gate 控制派发前是否强制通过浏览器诊断。preflight_origin、preflight_entry_path、preflight_checks 和 preflight_startup_ports 用于诊断。正式验收使用本轮候选服务和资源指纹。",
+      "playwright": "intake_gate 控制派发前是否要求浏览器诊断通过。preflight_origin、preflight_entry_path、preflight_checks 和 preflight_startup_ports 用于诊断。正式验收核对本轮候选服务和浏览器加载版本。",
       "login": "path 是登录页路径，username 是测试账号，浏览器使用已配对的登录会话。",
       "default_work_area": "页面验收默认进入的业务工区，id 用于定位，name 用于核对名称。"
     }

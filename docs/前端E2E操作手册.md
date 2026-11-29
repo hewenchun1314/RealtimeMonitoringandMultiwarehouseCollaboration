@@ -4,7 +4,7 @@
 
 ## 登录和选工区
 
-1. 用本单的候选版本启动前端，使用配对的测试 Chrome。默认登录地址为 `http://localhost:5000/aggregation-platform/sso/login`，账号为 `hewenchun`。执行器可使用 Chrome 对该账号的自动填充，或读取项目本地 `.local/e2e-login.json` 的 `username` 和 `password`。需要额外认证时记录「等待登录」。
+1. 用本单的候选版本启动前端，由 Playwright 打开独立测试浏览器。默认登录地址为 `http://localhost:5000/aggregation-platform/sso/login`，账号为 `hewenchun`。执行器可复用本项目的测试登录状态，登录失效时读取项目本地 `.local/e2e-login.json` 的 `username` 和 `password`。需要额外认证时记录「等待登录」。正式验收从宿主回执查看失败步骤和本地 Trace。
 2. 登录后打开 `/aggregation-platform/sso/home-page/work-area`，点击工区全名为「海能发陆上示范区工区」的行。确认该行已选中，再去原单指定的业务页面核对页头工区。原单明确指定其他工区时，以原单为准。
 3. 原单允许任意数据或未限定样本时，选择当前工区中有数据的案例和井。当前井缺少用例所需的数据时换井，当前案例没有合适的井时换案例。记录最终选用的名称。原单指定了复现样本时按指定样本验证。
 

@@ -136,6 +136,29 @@ class FrontendHostTests(unittest.TestCase):
         self.assertIn(str(self.folder / 'host-run' / 'inputs' / 'scenario.json'), command)
         self.assertEqual(json.loads((self.folder / 'agentlimb.json').read_text(encoding='utf8'))['status'], 'passed')
 
+    def test_playwright_snapshot_validates_and_writes_its_own_receipt(self):
+        config = json.loads(self.config.read_text('utf-8'))
+        e2e = config['e2e']
+        e2e['runner'] = 'playwright'
+        e2e['playwright'] = e2e.pop('agentlimb')
+        self.config.write_text(json.dumps(config), encoding='utf-8')
+        with closing(sqlite3.connect(self.database)) as conn, conn:
+            conn.execute('UPDATE work_items SET config_snapshot=?', (json.dumps(config),))
+        self.request()
+        stdout = self.root / 'stdout.log'
+        stdout.write_text(json.dumps({'runner': 'playwright', 'status': 'passed', 'stage': 'acceptance',
+                                      'marker': self.marker, 'attempt_id': self.attempt,
+                                      'scenario_cases': [{'name': 'scenario', 'status': 'passed'}]}), encoding='utf8')
+        proof = {'outcome': 'success', 'stop_confirmed': True, 'stdout_path': str(stdout),
+                 'receipt_path': str(self.root / 'result.json'),
+                 'stop_evidence': {'owned_processes_active_after_stop': 0}}
+        with patch.object(runner, 'run_stage', return_value=proof) as stage:
+            self.assertEqual(self.run_host()['result'], 'passed')
+            self.assertEqual(self.run_host()['status'], 'host_e2e_not_pending')
+        stage.assert_called_once()
+        receipt = json.loads((self.folder / 'playwright.json').read_text(encoding='utf8'))
+        self.assertEqual(receipt['runner'], 'playwright')
+
     def test_passed_report_missing_cases_becomes_environment_blocker(self):
         self.request()
         stdout = self.root / 'stdout.log'

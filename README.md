@@ -4,7 +4,7 @@
 
 ## 启动
 
-从仓库根目录运行。需要 Python 3.11+、Git、已登录的 Codex CLI，以及工单所涉及的仓库和工具。前端验收需要本机已配对且已登录的 AgentLimb 浏览器，发布需要可访问的镜像仓库和部署环境。
+从仓库根目录运行。需要 Python 3.11+、Git、已登录的 Codex CLI，以及工单所涉及的仓库和工具。前端验收需要前端工作区的 Playwright 依赖、本机测试浏览器和本地测试登录配置，发布需要可访问的镜像仓库和部署环境。
 
 1. 核对 [.agents/zentao-project.json](.agents/zentao-project.json) 的实例、项目/产品、接单账号、仓库和目标环境。实例地址应能从当前宿主访问。
 2. 在 `.local/zentao-credentials.json` 写入 `{"base_url":"与项目配置相同的地址","username":"禅道账号","password":"禅道密码"}`。此本地文件由当前宿主读取。启用钉钉时，可运行 `python .agents/skills/zentao-autodelivery/scripts/dingtalk_notify.py configure`，凭据保存在 `.local/dingtalk-credentials.json`。

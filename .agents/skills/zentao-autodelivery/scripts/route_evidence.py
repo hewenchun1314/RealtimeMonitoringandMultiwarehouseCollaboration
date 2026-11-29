@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from branch_check import git, planned_applications
+from browser_profile import browser_runner
 from deploy_state import (COMMIT, DEPLOY_STAGE, DIGEST, FRONTEND_DEPLOY_STAGE, FRONTEND_PROFILE, GIT_PUSH_STAGES, TAG,
                           configured_targets, deployed_receipt_matches, frontend_release_config,
                           rollout_matches, release_verification)
@@ -34,9 +35,11 @@ def frontend_evidence_root(store, config_directory, marker):
 
 
 def agentlimb_receipt_error(store, item, attempt_id, evidence, expected, config_directory):
-    path = evidence.get('agentlimb_receipt') if isinstance(evidence, dict) else None
+    runner = browser_runner(snapshot(item).get('e2e', {})) if 'config_snapshot' in item.keys() else 'agentlimb'
+    key = 'browser_receipt' if runner == 'playwright' else 'agentlimb_receipt'
+    path = evidence.get(key) if isinstance(evidence, dict) else None
     if not nonblank(path) or not config_directory:
-        return 'Provide the AgentLimb runner JSON receipt for this attempt'
+        return 'Provide the browser JSON receipt for this attempt'
     project = config_directory.parent
     root = frontend_evidence_root(store, config_directory, item['marker'])
     try:
@@ -49,14 +52,14 @@ def agentlimb_receipt_error(store, item, attempt_id, evidence, expected, config_
     route = get_split(store, item)
     versions = frontend_acceptance_versions(store, item, route)
     if (route or {}).get('post_merge_e2e'):
-        expected_path = root / 'frontend' / f'e2e-{attempt_id}' / 'agentlimb.json'
+        expected_path = root / 'frontend' / f'e2e-{attempt_id}' / (runner + '.json')
         host = receipt.get('host_run', {}) if isinstance(receipt, dict) else {}
         stop = host.get('stop_evidence', {}) if isinstance(host, dict) else {}
         if (receipt_path != expected_path or not isinstance(host, dict) or host.get('stop_confirmed') is not True
                 or not isinstance(stop, dict) or type(stop.get('owned_processes_active_after_stop')) is not int
                 or stop['owned_processes_active_after_stop'] != 0):
             return 'Provide the verified host receipt with tested process cleanup for this E2E attempt'
-    if (not isinstance(receipt, dict) or receipt.get('runner') != 'agentlimb' or receipt.get('marker') != item['marker']
+    if (not isinstance(receipt, dict) or receipt.get('runner') != runner or receipt.get('marker') != item['marker']
             or receipt.get('attempt_id') != attempt_id or receipt.get('status') != expected
             or receipt.get('stage') != 'acceptance' or not commit_map(versions) or receipt.get('versions') != versions):
         return 'AgentLimb receipt must match the active attempt, candidate versions and result'
@@ -109,7 +112,8 @@ def host_e2e_blocker_error(item, attempt_id, evidence, config_directory, outcome
     folder = frontend_evidence_root(store, config_directory, item['marker']) / 'frontend'
     folder = folder / f'e2e-{attempt_id}'
     request = folder / 'host-request.json'
-    receipt_path = folder / 'agentlimb.json'
+    runner = browser_runner(snapshot(item).get('e2e', {})) if 'config_snapshot' in item.keys() else 'agentlimb'
+    receipt_path = folder / (runner + '.json')
     try:
         if not request.is_file() and not (folder / 'host-run').exists() and not receipt_path.is_file():
             if outcome in ('skipped', 'timed_out'):
@@ -121,7 +125,7 @@ def host_e2e_blocker_error(item, attempt_id, evidence, config_directory, outcome
             return 'Record the E2E blocker, reason and cases not run, or provide the completed host receipt'
         receipt = json.loads(receipt_path.read_text(encoding='utf-8-sig'))
         if (not isinstance(receipt, dict) or receipt.get('attempt_id') != attempt_id
-                or receipt.get('marker') != item['marker'] or receipt.get('runner') != 'agentlimb'):
+                or receipt.get('marker') != item['marker'] or receipt.get('runner') != runner):
             return 'The active host E2E request requires its matching host receipt'
         if (folder / 'host-run' / attempt_id / 'e2e-host').exists():
             host = receipt.get('host_run')

@@ -12,6 +12,7 @@ import time
 from uuid import uuid4
 
 from claim import candidate
+from browser_profile import browser_config
 from ledger import item_identity, stamp, transaction
 from material_sync_runner import run_git_preflight
 from portable_lock import file_lock
@@ -47,7 +48,7 @@ def reserve_queue(config, database, project_id, session):
             defer_candidate(database, row, '暂时无法复核原单，下轮重新读取')
             results.append({'status': 'detail_unverified', 'item': item, 'error': type(error).__name__})
             continue
-        if (detail['eligible'] and e2e.get('enabled', True) and e2e.get('agentlimb', {}).get('intake_gate')
+        if (detail['eligible'] and e2e.get('enabled', True) and browser_config(e2e).get('intake_gate')
                 and config['development'].get('allowed_requirement_types') != ['backend_only'] and not browser_checked):
             from worker import run_e2e_preflight
             browser = run_e2e_preflight(None)

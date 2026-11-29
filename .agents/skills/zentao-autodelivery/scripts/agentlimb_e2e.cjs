@@ -293,6 +293,7 @@ async function checkPage(browser, options, scenario) {
   };
   const requireEntry = async () => (await authenticatedLocation()) === entry;
   await until(requireEntry, 'entry');
+  await browser.onReady?.();
 
   const passedChecks = [];
   let foregroundRetry = false;
@@ -464,4 +465,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { checkPage, runSession, scenarioResult };
+module.exports = { Blocked, checkPage, runSession, scenarioResult };

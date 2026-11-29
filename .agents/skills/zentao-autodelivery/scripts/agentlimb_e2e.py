@@ -1,4 +1,4 @@
-"""Run the project's browser acceptance through a paired AgentLimb Chrome profile."""
+"""Start the candidate frontend and run the configured browser acceptance."""
 
 import argparse
 from contextlib import closing
@@ -17,14 +17,10 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from portable_lock import file_lock
+from browser_profile import browser_config, browser_runner
 from runtime_paths import CONFIG_PATH, DATABASE_PATH, LOCAL_DIRECTORY, PROJECT_ROOT
 from service_runtime import command_args, resolve_command
 from merged_e2e_sources import RuntimeSourcesChanged, merged_workspace, prepare_committed_sources, verify_runtime_sources
-
-
-def browser_config(config):
-    # Old work-item snapshots retain their paths and checks, but all use AgentLimb.
-    return config.get('agentlimb', config.get('playwright', {}))
 
 
 def local_origin(value):
@@ -73,8 +69,7 @@ def browser_options(config, args):
         raise ValueError('Preflight requires an explicit read assertion')
     workspace = (CONFIG_PATH.parent / config['workspaces'][e2e['workspace']]).resolve(strict=True)
     options = {
-        'workspace': str(workspace), 'browser': os.getenv('ZENTAO_AGENTLIMB_BROWSER') or settings.get('browser', 'ZenTao-E2E'),
-        'host': os.getenv('ZENTAO_AGENTLIMB_HOST') or str(Path.home() / '.agentlimb' / 'host' / 'mcp-server.mjs'),
+        'workspace': str(workspace),
         'baseUrl': local_origin(args.base_url or settings['preflight_origin']),
         'loginPath': relative_url(e2e['login']['path']), 'platformPath': relative_url(e2e['platform_entry_path']),
         'entryPath': relative_url(profile.get('entry_path') or settings['preflight_entry_path']),
@@ -84,6 +79,15 @@ def browser_options(config, args):
     if e2e.get('work_area_path'):
         options['workAreaPath'] = relative_url(e2e['work_area_path'])
         options['loginFile'] = str(LOCAL_DIRECTORY / 'e2e-login.json')
+    if browser_runner(e2e) == 'playwright':
+        options.update(runner='playwright', channel=os.getenv('ZENTAO_PLAYWRIGHT_CHANNEL') or
+                       settings.get('channel') or ('chrome' if os.name == 'nt' else None),
+                       authState=str(LOCAL_DIRECTORY / 'e2e-browser-state.json'))
+        if args.startup_log:
+            options['trace'] = str(args.startup_log.resolve().with_name('browser-trace.zip'))
+    else:
+        options.update(browser=os.getenv('ZENTAO_AGENTLIMB_BROWSER') or settings.get('browser', 'ZenTao-E2E'),
+                       host=os.getenv('ZENTAO_AGENTLIMB_HOST') or str(Path.home() / '.agentlimb/host/mcp-server.mjs'))
     if args.scenario:
         scenario = args.scenario.resolve(strict=True)
         item_dir = DATABASE_PATH.parent / 'items' / (args.marker or '')
@@ -281,6 +285,17 @@ def prepare_frontend(config, options, startup_log):
     if (not isinstance(startup_ports, list) or any(type(p) is not int or not 1 <= p <= 65535 for p in startup_ports)
             or not set(ready_ports).issubset(startup_ports)):
         raise ValueError('All frontend readiness ports must be in the configured startup ports')
+    ready_urls = [options['baseUrl'] + options['loginPath']]
+    if services:
+        paths = config.get('startup_readiness_paths', {})
+        host = f'[{origin.hostname}]' if ':' in origin.hostname else origin.hostname
+        for port in ready_ports:
+            if str(port) not in paths:
+                continue
+            path = paths[str(port)]
+            if not isinstance(path, str) or not path.startswith('/') or path.startswith('//'):
+                raise ValueError('Frontend readiness must use a local HTTP path')
+            ready_urls.append(f'{origin.scheme}://{host}:{port}{path}')
     if not formal and port_in_use(origin.hostname, entry_port) and port_open(origin.hostname, entry_port):
         return {'mode': 'reused'}
     occupied = [port for port in sorted(set(startup_ports)) if port_in_use(origin.hostname, port)]
@@ -353,7 +368,8 @@ def prepare_frontend(config, options, startup_log):
         for process in processes:
             if (exit_code := process.poll()) is not None:
                 return {'mode': 'start-failed', 'reason': 'start-command-exited', 'exit_code': exit_code, **launched}
-        if all(port_open(origin.hostname, port) for port in ready_ports) and http_ready(options['baseUrl'] + options['loginPath']):
+        if (all(port_open(origin.hostname, port) for port in ready_ports)
+                and all(http_ready(url) for url in ready_urls)):
             return {'mode': 'started', **launched}
         sleep(1)
     return {'mode': 'start-failed', 'reason': 'startup-timeout', **launched}
@@ -365,7 +381,8 @@ def launch_frontend(argv, workspace, output, start_options):
 
 
 def browser_result(options, args):
-    command = ['node', str(Path(__file__).with_suffix('.cjs'))]
+    script = 'playwright_e2e.cjs' if options.get('runner') == 'playwright' else 'agentlimb_e2e.cjs'
+    command = ['node', str(Path(__file__).with_name(script))]
     try:
         completed = subprocess.run(command, input=json.dumps(options).encode('utf-8'), capture_output=True,
                                    timeout=None if args.scenario else 100, cwd=PROJECT_ROOT)
@@ -431,13 +448,15 @@ def main():
     parser.add_argument('--startup-log', type=Path)
     parser.add_argument('--candidate-workspace', type=Path)
     args = parser.parse_args()
+    runner = 'agentlimb'
     try:
         config = read_config(args.marker)
+        runner = browser_runner(config['e2e'])
         options = browser_options(config, args)
         deployment = acceptance_setup(config, options, args) if args.scenario else {}
         if args.candidate_workspace and not args.scenario:
             raise ValueError('Candidate workspace requires formal acceptance')
-        if not Path(options['host']).is_file():
+        if runner == 'agentlimb' and not Path(options['host']).is_file():
             result = {'status': 'blocked', 'stage': 'agentlimb-host', 'reason': 'host-not-installed'}
         else:
             result = run_serialized(config, options, args, deployment)
@@ -445,7 +464,7 @@ def main():
             result.update(marker=args.marker, attempt_id=options['attemptId'])
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
         result = {'status': 'blocked', 'stage': 'runner-configuration'}
-    print(json.dumps({'runner': 'agentlimb', **result}, ensure_ascii=False))
+    print(json.dumps({'runner': runner, **result}, ensure_ascii=False))
     return int(result.get('status') != 'passed')
 
 

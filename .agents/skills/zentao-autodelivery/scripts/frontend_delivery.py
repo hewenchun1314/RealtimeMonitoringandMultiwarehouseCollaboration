@@ -28,7 +28,8 @@ def resources(item, config_directory):
     e2e = config.get('e2e', {})
     startup_ports = e2e.get('startup_ports')
     if startup_ports is None:
-        browser = e2e.get('agentlimb', e2e.get('playwright', {}))
+        from browser_profile import browser_config
+        browser = browser_config(e2e)
         startup_ports = list(browser.get('preflight_startup_ports', []))
         origin = urlsplit(browser.get('preflight_origin', ''))
         if origin.hostname:

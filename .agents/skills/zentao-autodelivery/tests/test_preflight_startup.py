@@ -229,6 +229,23 @@ class PreflightStartupTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[0][1:], ['run', 'serve-shell-hub'])
         self.assertEqual(start.call_args.kwargs['cwd'], str(self.workspace))
 
+    def test_scoped_startup_waits_for_the_candidate_http_entry(self):
+        options = e2e.browser_options(self.config, self.args)
+        options['startupServices'] = [('.', 'serve', 5000), ('.', 'serve', 5006)]
+        self.config['e2e']['startup_readiness_paths'] = {'5006': '/cooperation/'}
+        child = Mock(pid=37, poll=Mock(return_value=None))
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(e2e, 'port_in_use', return_value=False),
+              patch.object(e2e, 'port_open', return_value=True),
+              patch.object(e2e, 'http_ready', side_effect=[True, False, True, True]) as ready,
+              patch.object(e2e, 'sleep') as pause,
+              patch.object(e2e, 'launch_frontend', return_value=child)):
+            result = e2e.prepare_frontend(self.config['e2e'], options, Path(folder) / 'frontend.log')
+        self.assertEqual(result['mode'], 'started')
+        self.assertEqual([call.args[0] for call in ready.call_args_list],
+                         ['http://localhost:5000/login', 'http://localhost:5006/cooperation/'] * 2)
+        pause.assert_called_once_with(1)
+
     def test_start_command_exit_is_reported_before_browser(self):
         options = e2e.browser_options(self.config, self.args)
         with (tempfile.TemporaryDirectory() as folder, patch.object(e2e, 'port_in_use', return_value=False),
