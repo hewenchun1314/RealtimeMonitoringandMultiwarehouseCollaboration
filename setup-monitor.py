@@ -22,6 +22,7 @@ DATABASE = LOCAL / 'zentao-delivery-v2/workflow.sqlite3'
 STATE_DIR = LOCAL / 'monitor-setup'
 STATE = STATE_DIR / 'installation.json'
 LOG = STATE_DIR / 'monitor.log'
+READABLE_LOG = STATE_DIR / 'monitor-readable.log'
 TASK = 'zentao-delivery-' + sha256(os.path.normcase(str(ROOT)).encode()).hexdigest()[:16]
 SCRIPT_DIR = ROOT / '.agents/skills/zentao-autodelivery/scripts'
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -239,8 +240,164 @@ def enable(duration):
         config['monitor']['enabled'] = True
         write_json(CONFIG, config)
     LOG.unlink(missing_ok=True)
+    READABLE_LOG.unlink(missing_ok=True)
     scheduler('start', previous)
     return wait_for_monitor(previous, duration)
+
+
+STATUS_TEXT = {
+    'baseline': '建立基线',
+    'scanned': '扫描完成',
+    'partial': '扫描不完整',
+    'stale': '观察时间过期',
+    'scope_mismatch': '范围不匹配',
+    'source_verification_required': '缺少来源校验',
+    'disabled': '监测未启用',
+    'monitor_error': '监测出错',
+    'reserved': '已领取',
+    'busy': '并发已满，等待空位',
+    'no_candidate': '无待领工单',
+    'queue_changed': '队列变化，下轮重试',
+    'not_eligible': '复核后不符合接单条件',
+    'stale_check': '复核时间过期',
+    'detail_unverified': '原单复核失败，下轮重试',
+    'worker_busy': '执行器忙',
+    'worker_started': '执行器已启动',
+    'git_preflight_passed': '需求仓预检通过',
+    'git_preflight_busy': '需求仓预检忙（上一轮未收尾）',
+    'git_preflight_failed': '需求仓预检失败',
+    'git_preflight_skipped': '需求仓预检跳过',
+    'preflight_reservation_retained': '保留领取等待重试',
+    'worker_git_preflight_blocked': 'Git 预检未通过，暂停派发',
+    'idle': '空闲',
+}
+
+
+def _text(value, limit=160):
+    text = ' '.join(str(value).split())
+    return text if len(text) <= limit else text[:limit] + '…'
+
+
+def _label(status):
+    return STATUS_TEXT.get(status, _text(status, 60))
+
+
+def _identity(value):
+    if not isinstance(value, list) or not value:
+        return '0'
+    head = '、'.join('#' + str(item) for item in value[:5])
+    return f'{len(value)}（{head}{"…" if len(value) > 5 else ""}）'
+
+
+def _admission(entry):
+    if not isinstance(entry, dict):
+        return _text(entry)
+    item = entry.get('item') if isinstance(entry.get('item'), dict) else {}
+    lead = f"#{item['id']} " if item.get('id') else ''
+    label = _label(entry.get('status'))
+    if entry.get('expires_at'):
+        label += f"，租约至 {str(entry['expires_at'])[11:19]}"
+    if entry.get('error'):
+        label += f"，{_text(entry['error'], 80)}"
+    return lead + label
+
+
+def _writebacks(value):
+    if not isinstance(value, dict):
+        return _text(value)
+    label = _label(value.get('status'))
+    processed = value.get('processed')
+    if isinstance(processed, dict) and processed:
+        label += '，已处理 ' + '、'.join(f'{key} {count}' for key, count in processed.items())
+    return label
+
+
+def readable(message, stamp):
+    """Turn one machine JSON line into a short human summary."""
+    scan = message.get('scan')
+    lines = []
+    if isinstance(scan, dict) and scan:
+        counts = scan.get('counts') if isinstance(scan.get('counts'), dict) else {}
+        eligible = scan.get('eligible_ids') if isinstance(scan.get('eligible_ids'), dict) else {}
+        claim = scan.get('claim') if isinstance(scan.get('claim'), dict) else {}
+        pieces = [f"扫描 {str(scan.get('scan_id', '?'))[-12:]}",
+                  f"项目 {scan.get('project_id', '?')}",
+                  f"需求 {counts.get('story', 0)} / Bug {counts.get('bug', 0)}",
+                  f"可领需求 {_identity(eligible.get('story'))}",
+                  f"可领 Bug {_identity(eligible.get('bug'))}"]
+        if claim.get('status'):
+            pieces.append(_label(claim['status']))
+        if scan.get('error'):
+            pieces.append('错误：' + _text(scan['error']))
+        lines.append(stamp + '  ' + ' · '.join(pieces))
+    if message.get('status') in ('monitor_error', 'disabled'):
+        reason = message.get('reason') or message.get('error') or ''
+        lines.append(f"{stamp}  {_label(message['status'])}" + (f"：{_text(reason)}" if reason else ''))
+        return '\n'.join(lines)
+    admissions = message.get('admissions')
+    if isinstance(admissions, list):
+        for entry in admissions:
+            lines.append(stamp + '  派发 → ' + _admission(entry))
+    workers = message.get('workers') if isinstance(message.get('workers'), list) else None
+    if workers:
+        lines.append(stamp + '  执行器 → ' + '、'.join(_text(item, 80) for item in workers))
+    writebacks = message.get('writebacks') if isinstance(message.get('writebacks'), dict) else {}
+    if writebacks.get('status') not in (None, 'idle') or writebacks.get('processed') or message.get('notifications'):
+        lines.append(stamp + '  回写 → ' + _writebacks(writebacks))
+    if lines:
+        return '\n'.join(lines)
+    if set(message) - {'workers', 'writebacks', 'notifications', 'admissions'}:
+        return stamp + '  ' + _text(json.dumps(message, ensure_ascii=False), 300)
+    # Empty heartbeats repeat every ten seconds; only keep lines with real activity.
+    return ''
+
+
+class ReadableTee:
+    """Keep the machine log parseable while writing a readable copy."""
+
+    encoding = 'utf-8'
+
+    def __init__(self, machine, readable_path):
+        self.machine = machine
+        self.readable = readable_path.open('w', encoding='utf-8')
+        self.pending = ''
+        self.readable.write('# 禅道自动交付监测 · 可读日志；原始 JSON 见 monitor.log\n')
+
+    def write(self, text):
+        self.machine.write(text)
+        self.pending += text
+        while '\n' in self.pending:
+            line, self.pending = self.pending.split('\n', 1)
+            if line.strip():
+                self._emit(line)
+
+    def _emit(self, line):
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            message = json.loads(line)
+        except ValueError:
+            self.readable.write(f'{stamp}  {_text(line, 500)}\n')
+        else:
+            if not isinstance(message, dict):
+                self.readable.write(f'{stamp}  {_text(line, 300)}\n')
+            else:
+                block = readable(message, stamp)
+                if block:
+                    self.readable.write(block + '\n')
+        self.readable.flush()
+
+    def flush(self):
+        self.machine.flush()
+        self.readable.flush()
+
+    def close(self):
+        self.readable.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
 
 
 def watch():
@@ -250,7 +407,8 @@ def watch():
     with file_lock(STATE_DIR / 'watch.lock') as acquired:
         if not acquired:
             return 1
-        with LOG.open('w', encoding='utf-8') as log, redirect_stdout(log), redirect_stderr(log):
+        with LOG.open('w', encoding='utf-8') as log, ReadableTee(log, READABLE_LOG) as tee, \
+                redirect_stdout(tee), redirect_stderr(tee):
             config = read_json(CONFIG)
             if (not DATABASE.is_file() or not config.get('monitor', {}).get('enabled')
                     or scope_hash(config) != installation['scope']):

@@ -62,8 +62,10 @@ def resolve_cli(config=None):
 
 
 def command(cli, operation, chat_id=None, *, protected_roots=(), writable_roots=()):
-    argv = [str(cli), '--ask-for-approval', 'never', 'exec',
-            '--json', '--color', 'never', '--skip-git-repo-check']
+    # 本机 Codex 配置若启用 approvals_reviewer=auto_review，会把会话审批策略记成 on-request，
+    # 无人值守校验只认 never；这里显式覆盖回 user，让 --ask-for-approval never 生效。
+    argv = [str(cli), '--ask-for-approval', 'never', '-c', 'approvals_reviewer="user"',
+            'exec', '--json', '--color', 'never', '--skip-git-repo-check']
     if protected_roots or writable_roots:
         if any(root.is_relative_to(protected) for root in writable_roots for protected in protected_roots):
             raise ValueError('A writable worker root is inside a read-only dependency')

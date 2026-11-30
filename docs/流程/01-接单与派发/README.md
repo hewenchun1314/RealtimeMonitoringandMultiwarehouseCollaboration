@@ -34,7 +34,7 @@ python -B .agents/skills/zentao-autodelivery/scripts/monitor.py --recheck bug 2 
 | --- | --- | --- |
 | 接哪个实例、项目、产品 | `zentao.base_url`、`project_name`、`scope_mode`、`product_id` | 改完先跑只读核验，确认项目 ID 和产品 ID |
 | 接谁的、接哪些状态 | `zentao.assigned_to_accounts`、`accepted_statuses` | 某类填 `[]` 即暂停接收该类 |
-| 扫描间隔 | `monitor.interval_minutes` | 当前 60 分钟；实际唤醒由系统定时任务决定 |
+| 扫描间隔 | `monitor.interval_minutes` | 当前 5 分钟；实际唤醒由系统定时任务决定 |
 | 启停监测 | `python -B setup-monitor.py enable / status / pause` | `enable` 会先做无派发扫描建基线 |
 | 初始化时是否自动建监测 | [AGENTS.md](../../../AGENTS.md)「初始化时自动建监测」 | 默认自动执行 `enable`；前置不满足时只报阻塞，不建任务 |
 | 同时处理几张单 | `development.max_concurrent_items` | 当前 1 张；调大前先确认机器与账号承受能力 |

@@ -31,7 +31,7 @@
 4. 只读核验通过后立即执行 `python -B setup-monitor.py enable`（属于初始化动作，不再单独征求确认），看到 `phase: ready` 才算就绪。
 5. 就绪后交付提单方式；首单保留远端推送、部署和钉钉关闭。
 
-配置中的 `workspaces` 路径相对 `.agents/` 解析。打包默认 `monitor.enabled: false`，初始化时由 `enable` 在基线通过后置为 `true`，扫描间隔由 `monitor.interval_minutes` 决定（当前 60 分钟），实际唤醒由系统用户级任务负责。
+配置中的 `workspaces` 路径相对 `.agents/` 解析。打包默认 `monitor.enabled: false`，初始化时由 `enable` 在基线通过后置为 `true`，扫描间隔由 `monitor.interval_minutes` 决定（当前 5 分钟），实际唤醒由系统用户级任务负责。
 
 ## 初始化时自动建监测
 
