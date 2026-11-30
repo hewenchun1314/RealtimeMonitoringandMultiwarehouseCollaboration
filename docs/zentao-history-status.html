@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>海能发地质工程一体化 · 历史工单进度（文档版）</title>
+<style>
+:root {
+    color-scheme: light;
+    font-family: "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    color: #172b40;
+    background: #f1f5f9;
+    font-size: 15px;
+    line-height: 1.55;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 1500px; margin: 0 auto; padding: 34px clamp(16px, 3.2vw, 48px) 56px; }
+.masthead {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
+    gap: 24px; padding: clamp(24px, 3.7vw, 46px);
+    color: #f8fbff; background: linear-gradient(120deg, #122a43 0%, #154263 100%);
+    border: 1px solid #183c58; border-radius: 17px; box-shadow: 0 12px 34px #122a431c;
+}
+.project { font-weight: 600; font-size: 14px; color: #b9d3e7; margin: 0 0 9px; }
+h1 { font-size: clamp(26px, 3vw, 40px); line-height: 1.2; margin: 0 0 14px; letter-spacing: .035em; }
+.meta { color: #d6e5f0; margin: 0; font-size: 13px; display: flex; gap: 8px 20px; flex-wrap: wrap; }
+.live-link {
+    color: #102f48; background: #e7f3ff; text-decoration: none; border: 1px solid #c4def5;
+    border-radius: 8px; padding: 9px 16px; font-size: 13px; font-weight: 700; white-space: nowrap;
+}
+.live-link:hover { background: #fff; }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; margin: 19px 0 25px; }
+.metric {
+    min-width: 0; margin: 0; padding: 15px 19px 12px; background: #fff;
+    border: 1px solid #dbe5ee; border-radius: 11px; box-shadow: 0 2px 8px #193b5410;
+}
+.metric dt { font-size: 13px; color: #4a6279; font-weight: 600; overflow-wrap: anywhere; }
+.metric dd { margin: 4px 0 0; font-variant-numeric: tabular-nums; font-size: 28px; line-height: 1.2; font-weight: 750; }
+.metric--complete { border-color: #a7c8de; background: #eef8ff; }
+.metric--complete dd { color: #075982; }
+.items { background: #fff; border: 1px solid #d7e2eb; border-radius: 14px; margin: 0 0 20px; overflow: hidden; box-shadow: 0 4px 19px #16334a0c; }
+.section-head { display: flex; justify-content: space-between; align-items: center; gap: 12px 24px; padding: 18px 21px; }
+h2 { font-size: 19px; line-height: 1.35; margin: 0; }
+h2 span { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #eaf0f6; color: #3b5269; font-size: 13px; vertical-align: 2px; }
+.section-progress { width: min(42%, 300px); text-align: right; }
+.section-progress small { display: block; color: #526980; font-size: 12px; }
+.section-progress progress {
+    display: block; width: 100%; height: 7px; margin: 5px 0 0;
+    appearance: none; border: 0; border-radius: 999px;
+    background: #e6edf4; color: var(--progress-fill, #267aa8);
+}
+.section-progress progress::-webkit-progress-bar { background: #e6edf4; border-radius: 999px; }
+.section-progress progress::-webkit-progress-value { background: var(--progress-fill, #267aa8); border-radius: 999px; }
+.section-progress progress::-moz-progress-bar { background: var(--progress-fill, #267aa8); border-radius: 999px; }
+.items--queued { --progress-fill: #ad6619; }
+.items--complete { --progress-fill: #25816a; }
+.empty-queue { margin: 0; padding: 12px 21px; color: #526980; background: #f8fbfd; border-top: 1px solid #e2eaf0; }
+.snapshot-note { color: #526980; font-size: 13px; margin: 0; padding: 0 21px 14px; }
+.status-note { display: block; margin-top: 3px; color: #526980; font-size: 12px; }
+.grid-scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 1060px; table-layout: fixed; text-align: left; }
+th { background: #edf3f9; color: #304a62; font-size: 13px; font-weight: 700; white-space: nowrap; }
+th, td { padding: 13px 14px; border-bottom: 1px solid #e2eaf0; vertical-align: top; }
+tbody > tr:nth-child(even) { background: #f8fbfd; }
+tbody > tr:hover { background: #edf6fc; }
+tbody > tr:last-child td { border-bottom: 0; }
+td { font-size: 13px; color: #2c4459; line-height: 1.6; overflow-wrap: anywhere; }
+td:first-child > a { font-size: 14px; font-weight: 700; color: #075582; text-decoration: none; }
+td:first-child > a:hover, details a:hover { text-decoration: underline; }
+.status { display: inline-flex; align-items: center; border-radius: 999px; padding: 2px 8px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+.status--done { color: #095943; background: #ddf2ea; }
+.status--pending { color: #784108; background: #fff0d2; }
+.status--blocked { color: #9c2d37; background: #fde7e9; }
+.status--neutral { color: #3b5269; background: #eaf0f6; }
+td:last-child { font-variant-numeric: tabular-nums; text-align: center; }
+details summary { color: #075882; cursor: pointer; }
+.record-detail { margin: 6px 0 0; color: #526980; }
+details ul { margin: 8px 0 0; padding-left: 19px; }
+details li + li { margin-top: 5px; }
+details a { color: #075882; }
+a:focus-visible, summary:focus-visible, .grid-scroll:focus-visible { outline: 2px solid #146aa0; outline-offset: 3px; }
+.empty { color: #526980; padding: 0 21px 18px; margin: 0; }
+@media (max-width: 1140px) {
+    main { padding-top: 18px; }
+    .masthead { gap: 18px; }
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .metric { padding: 12px 13px; }
+    .metric dd { font-size: 24px; }
+    .section-head { padding: 16px; }
+    .empty-queue { padding-inline: 16px; }
+    .snapshot-note { padding-inline: 16px; }
+    .status-note { grid-column: 2; margin-top: -6px; }
+    table, tbody, tr { display: block; min-width: 0; }
+    colgroup, thead { display: none; }
+    tbody > tr { padding: 12px 16px; border-top: 1px solid #e2eaf0; }
+    td { display: grid; grid-template-columns: 7em minmax(0, 1fr); gap: 10px; border: 0; padding: 4px 0; }
+    td::before { content: attr(data-label); color: #546b82; font-size: 12px; }
+    td:first-child { display: block; padding: 0 0 7px; }
+    td:first-child::before { content: none; }
+    td:last-child { text-align: left; }
+    td:nth-child(2) .status { justify-self: start; }
+}
+</style>
+</head>
+<body>
+<main>
+<header class="masthead">
+<div>
+<p class="project">海能发地质工程一体化</p>
+<h1>历史工单进度</h1>
+<p class="meta"><span>文档整理版</span><span>账本记录至 2026-11-27 20:16（北京时间）</span><span>最近一次完整扫描 2026-11-27 19:12:07 +0800</span></p>
+</div>
+<a class="live-link" href="../.local/zentao-delivery-v2/status.html">打开当前看板</a>
+</header>
+<div class="metrics" aria-label="历史工单汇总"><dl class="metric"><dt>执行中</dt><dd>0</dd></dl><dl class="metric"><dt>等待禅道评审</dt><dd>0</dd></dl><dl class="metric"><dt>排队中</dt><dd>0</dd></dl><dl class="metric metric--complete"><dt>已收尾</dt><dd>18</dd></dl></div>
+<section class="items" aria-labelledby="running-title">
+<div class="section-head"><h2 id="running-title">执行中 <span>0</span></h2>
+<div class="section-progress"><small>占看板工单 0 / 18</small><progress aria-label="执行中工单占比" value="0" max="18"></progress></div></div>
+<p class="empty-queue">快照中暂无执行中的工单</p>
+</section>
+<section class="items items--queued" aria-labelledby="queued-title">
+<div class="section-head"><h2 id="queued-title">排队中 <span>0</span></h2>
+<div class="section-progress"><small>占看板工单 0 / 18</small><progress aria-label="排队中工单占比" value="0" max="18"></progress></div></div>
+<p class="empty-queue">快照中暂无排队中的工单</p>
+</section>
+<section class="items items--complete" aria-labelledby="completed-title">
+<div class="section-head"><h2 id="completed-title">已收尾 <span>18</span></h2>
+<div class="section-progress"><small>占看板工单 18 / 18</small><progress aria-label="已收尾工单占比" value="18" max="18"></progress></div></div>
+<p class="snapshot-note">「文档标注」表示整理版对交付状态的调整。可展开查看历史执行和拆分任务记录。</p>
+<div class="grid-scroll" role="region" aria-label="已收尾工单表格" tabindex="0"><table><colgroup><col style="width:24%"><col style="width:10%"><col style="width:13%"><col style="width:26%"><col style="width:18%"><col style="width:9%"></colgroup><thead><tr><th scope="col">禅道工单</th><th scope="col">状态</th><th scope="col">最后记录步骤</th><th scope="col">范围与执行记录</th><th scope="col">拆分任务记录</th><th scope="col">快照待回写</th></tr></thead><tbody>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=story&amp;f=view&amp;storyID=34">需求 #34 测井图片道</a></td><td data-label="状态"><span class="status status--neutral">主动停跑</span></td><td data-label="最后记录步骤">计划</td><td data-label="范围与执行记录">—</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=story&amp;f=view&amp;storyID=35">需求 #35 测井图片道</a></td><td data-label="状态"><span class="status status--done">已交付</span><small class="status-note">文档标注</small></td><td data-label="最后记录步骤">合回</td><td data-label="范围与执行记录">—</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=story&amp;f=view&amp;storyID=36">需求 #36 交汇图弹窗与按钮样式对齐</a></td><td data-label="状态"><span class="status status--done">已交付</span><small class="status-note">文档标注</small></td><td data-label="最后记录步骤">前端合回</td><td data-label="范围与执行记录"><details><summary>纯前端 · 已合回 tet-smart-log</summary><p class="record-detail">纯前端（项目配置）；当次自动化页面验收失败；前端合回 tet-smart-log@8a6c2abcc715cd3991f7ae7b2e366c015091773f</p></details></td><td data-label="拆分任务记录"><details><summary>2 项历史拆分</summary><p class="record-detail">快照记录 · 研发 0/2 · 禅道已关闭 0/2</p><ul><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=1">#1</a> · F1 · 前端 · 在 aggregation-platform-4 的 children/tet-smart-log 中对齐 src/views/crossplot 现有弹窗及弹窗内按钮的样式。以 src/views/curve-validation 的 OperationDialog.vue（处理、保存及离开确认）和 LinkedPlotsDialog.vue（查看类）为参照。入口为交汇图 http://localhost:5000/aggregation-platform/shell-hub/data-preprocessing?preprocessingTab=crossplot 和曲线校验 http://localhost:5000/aggregation-platform/shell-hub/data-preprocessing?preprocessingTab=curve-validation。 · 待交付 · 独立验收未通过或待验证 · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=2">#2</a> · F2 · 前端 · 在 aggregation-platform-4 的 children/tet-smart-log 中对齐 src/views/crossplot 的图表工具栏及异常点清单现有页面按钮样式。以 src/views/curve-validation 的 index.vue 与 DetailView.vue 中同用途页面按钮为参照。入口为交汇图 http://localhost:5000/aggregation-platform/shell-hub/data-preprocessing?preprocessingTab=crossplot 和曲线校验 http://localhost:5000/aggregation-platform/shell-hub/data-preprocessing?preprocessingTab=curve-validation。 · 待交付 · 独立验收未通过或待验证 · 迭代 4 · 指派 DOt-hwc · 未开始</li></ul></details></td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=story&amp;f=view&amp;storyID=37">需求 #37 【钉钉通知实单测试】纠正聚合平台 README 分支信息检查示例</a></td><td data-label="状态"><span class="status status--done">已交付</span></td><td data-label="最后记录步骤">前端合回</td><td data-label="范围与执行记录"><details><summary>纯前端 · 已合回 aggregation-platform</summary><p class="record-detail">纯前端（项目配置）；页面验收已跳过（项目配置关闭）；前端合回 aggregation-platform@4646ded8ab57fe1d81330ab9cbeb10825bdb067e</p></details></td><td data-label="拆分任务记录"><details><summary>1 项已关闭</summary><p class="record-detail">快照记录 · 研发 1/1 · 禅道已关闭 1/1</p><ul><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=3">#3</a> · F1 · 前端 · 修正 aggregation-platform 的 AI-development 分支根 README.md 中的分支信息检查示例，仅删除误作命令的文档两行。 · 已合回，页面验收已跳过 · 单测和代码审查通过且相关仓库已合回，页面验收按项目配置跳过 · 迭代 4 · 指派 DOt-hwc · 已关闭</li></ul></details></td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=story&amp;f=view&amp;storyID=40">需求 #40 REQ-035 解释结论管理（本期本地功能）</a></td><td data-label="状态"><span class="status status--pending">待验证</span></td><td data-label="最后记录步骤">前端镜像发布</td><td data-label="范围与执行记录">前后端（需求标记）；服务验收通过；后端合回 smart-geo@63a2c981abc6ba63041b80586f3df59ede3d551d；页面验收通过；前端合回 SmartLogging-SPARK@de689885c50feb0d51b8c74b778f3c9b90cc773a；后端部署待验证；前端镜像已推送 Harbor hzhub.tracyenergy.cn:6443/internalrd/tet-micro-data-pool-web-new:7e80e084c21a3033a8a5a2b1-zentao-ai-development（sha256:bba14449a4004312c45d0fe3c659cce54ccac48134f746d75e9631e0a7e480b6）；前端已在 Rancher 更新 internalrd/cnooced-suite-web，1 个 Pod 已就绪</td><td data-label="拆分任务记录"><details><summary>研发 3/16 · 禅道已关闭 3/16</summary><ul><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=18">#18</a> · B1 · 后端 · Smart-Geo 本地解释结论主表查询。按当前案例、权限与所选井返回一井一结论记录的分页和摘要，提供稳定记录标识。 · 待交付 · 待核验部署：smart-geo · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=19">#19</a> · B2 · 后端 · Smart-Geo 单井结论详情及各业务操作共享的本地保存结果读取口径。 · 待交付 · 待核验部署：smart-geo · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=20">#20</a> · B3 · 后端 · Smart-Geo 层段合并校验、原子保存和回读。 · 待交付 · 待核验部署：smart-geo · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=21">#21</a> · B4 · 后端 · Smart-Geo 本地曲线候选、井覆盖和固定指标字典契约。优先复用可提供所需口径的现有业务查询，按差距补齐。 · 待交付 · 待核验部署：smart-geo · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=22">#22</a> · B5 · 后端 · Smart-Geo 按本地原始曲线补算层段指标。负责样本可追溯性、计算及逐结论持久化和失败反馈。 · 待交付 · 待核验部署：smart-geo · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=23">#23</a> · B6 · 后端 · Smart-Geo 按选中的本地结论记录导出已保存层段、指标及实际来源。 · 待交付 · 待核验部署：smart-geo · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=24">#24</a> · B7 · 后端 · Smart-Geo 移除指定解释结论中的井记录，按记录独立校验和删除，返回逐项结果。 · 待交付 · 待核验部署：smart-geo · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=25">#25</a> · F1 · 前端 · SmartLogging-SPARK 在成果管理的解释结论管理入口重建右侧主表和选择交互，沿用左侧井树、曲线树及其搜索和展开。 · 已验收并合回 · 独立验收通过且相关仓库已合回 · 迭代 4 · 指派 DOt-hwc · 已关闭</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=26">#26</a> · F2 · 前端 · SmartLogging-SPARK 对接 Smart-Geo 本地分页列表，按最新井范围、搜索和已有选择执行数据加载及刷新。 · 待交付 · 依赖受阻：B1 · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=27">#27</a> · F3 · 前端 · SmartLogging-SPARK 实现单井结论只读详情、跨页选择及返回主表。 · 待交付 · 依赖受阻：B2 · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=28">#28</a> · F4 · 前端 · SmartLogging-SPARK 对接层段合并，展示校验、确认和操作结果，并刷新详情及主表摘要。 · 待交付 · 依赖受阻：B3 · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=29">#29</a> · F5 · 前端 · SmartLogging-SPARK 实现曲线计算配置弹窗的选择、映射校验和键盘交互。 · 已验收并合回 · 独立验收通过且相关仓库已合回 · 迭代 4 · 指派 DOt-hwc · 已关闭</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=30">#30</a> · F6 · 前端 · SmartLogging-SPARK 对接本地候选与计算提交，用实际结果驱动反馈及列表刷新，并核对详情回读。 · 待交付 · 依赖受阻：B4、B5 · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=31">#31</a> · F7 · 前端 · SmartLogging-SPARK 使用跨页勾选调用 Smart-Geo 导出并触发下载，显示成功或可重试的错误。 · 待交付 · 依赖受阻：B6 · 迭代 4 · 指派 DOt-hwc · 未开始</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=32">#32</a> · F8 · 前端 · SmartLogging-SPARK 实现行级和批量删除确认的目标快照、清单与取消交互。 · 已验收并合回 · 独立验收通过且相关仓库已合回 · 迭代 4 · 指派 DOt-hwc · 已关闭</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=33">#33</a> · F9 · 前端 · SmartLogging-SPARK 提交删除快照，按 Smart-Geo 逐项结果更新选中项、反馈与分页。 · 待交付 · 依赖受阻：B7 · 迭代 4 · 指派 DOt-hwc · 未开始</li></ul></details></td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=2">Bug #2 多井柱状图未选井时显示重复的选井提示修改</a></td><td data-label="状态"><span class="status status--done">已交付</span><small class="status-note">文档标注</small></td><td data-label="最后记录步骤">前端E2E</td><td data-label="范围与执行记录"><details><summary>纯前端 · 多井柱状图未选井提示</summary><p class="record-detail">纯前端（AI 研判）；当次自动化页面验收失败</p></details></td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=4">Bug #4 曲线校验详情页显示多余的图表刷新图标</a></td><td data-label="状态"><span class="status status--done">已交付</span><small class="status-note">文档标注</small></td><td data-label="最后记录步骤">前端E2E</td><td data-label="范围与执行记录"><details><summary>纯前端 · 曲线校验详情页刷新图标</summary><p class="record-detail">纯前端（AI 研判）；当次自动化页面验收失败</p></details></td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=story&amp;f=view&amp;storyID=43">需求 #43 REQ-036-裂缝密度曲线手动计算后端</a></td><td data-label="状态"><span class="status status--blocked">阻断</span></td><td data-label="最后记录步骤">后端分支核验</td><td data-label="范围与执行记录">纯后端（AI 研判）</td><td data-label="拆分任务记录"><details><summary>研发 0/10 · 禅道已关闭 0/10</summary><ul><li>待建单 · B1 · 后端 · 实现当前案例的裂缝密度配置保存、读取及公共配置校验，接入现有权限、案例配置存储和统一错误合同，补齐配置接口 Swagger。为触发接口提供一致的配置规范化规则。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li><li>待建单 · B10 · 后端 · 在服务器工作负载健康后，通过部署环境真实入口独立复验配置、异步任务、成果和 UAA，形成 AC-007 的服务器证据及逐任务交付结果。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li><li>待建单 · B2 · 后端 · 实现 DP FMI 只读适配，使用任务冻结的项目和执行身份按业务井 ID 取数，校验响应结构与每条 md，输出保留重复记录的数值集合和可定位的失败原因。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li><li>待建单 · B3 · 后端 · 实现独立的裂缝密度采样算法及资源保护，按 FMI 记录数量和完整窗口长度计算等间隔曲线，提供符合现有成果协议的采样元数据与样本。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li><li>待建单 · B4 · 后端 · 实现触发 API、冻结快照、执行槽和名称占用校验，复用任务中心 SDK 注册根任务及逐井叶子，补齐触发接口 Swagger，并处理注册失败的占用释放。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li><li>待建单 · B5 · 后端 · 实现 Smart-Geo 裂缝密度叶子任务命令处理，串接 DP 取数和算法，暂存 MinIO 样本并返回既有结果协议，落实叶子状态、STOP、命令重放和选择性重试。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li><li>待建单 · B6 · 后端 · 实现根任务 FINALIZE 聚合校验、整批案例成果发布和失败清理，复用现有草稿、覆盖、回滚或补偿机制，确保正式成果与根终态一致。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li><li>待建单 · B7 · 后端 · 接入现有 CurveCalcFinished UAA 完成通知，依据冻结身份和实际发布结果生成成功或失败消息，并记录通知传输异常。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li><li>待建单 · B8 · 后端 · 完成本地真实服务独立验收及发布前门禁。先落实开发、单测、独立审核和修复复验后在 AI-development 提交本地 commit，再从该提交启动服务，逐项验证接口、任务、曲线和 UAA。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li><li>待建单 · B9 · 后端 · 基于本地接口验收通过的 AI-development 提交，按镜像 skill 构建、验证和推送 Smart-Geo 镜像，并通过现有部署能力更新实际已授权服务器工作负载，核验健康和运行版本。 · 待交付 · REQ-036仅允许Smart-Geo所有开发及候选提交位于AI-development；本次账本分支回执及只读核验强制zentao/hnf-b9e04f7dbdcace422c33-1-backend，固定宿主准备/候选请求无法满足该限制。未请求branch_prepare，未建树、未改代码或Git。 · 迭代 待定 · 指派 待定 · 待建单 · 原需求迭代未关联或不唯一，待建单</li></ul></details></td><td data-label="快照待回写">20</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=story&amp;f=view&amp;storyID=44">需求 #44 REQ-036 裂缝密度曲线手动计算后端（重新接单）</a></td><td data-label="状态"><span class="status status--pending">待验证</span></td><td data-label="最后记录步骤">后端部署</td><td data-label="范围与执行记录">纯后端（AI 研判）；服务验收已跳过；后端 Git 推送待完成；后端部署已跳过，待验证</td><td data-label="拆分任务记录"><details><summary>研发 0/5 · 禅道已关闭 0/5</summary><ul><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=48">#48</a> · B1 · 后端 · 在 smart-geo 复用现有手动计算权限、案例配置及参数校验，实现 FRACTURE_DENSITY 的 POST /config/save、GET /config/get 和共用请求模型；统一保存、回读及触发所用默认值与归一化，验证案例、业务井和本地输出数据集归属，补齐 Swagger。仅修改后续核验的 smart-geo 工单工作树。 · 待交付 · backend.integration 固定宿主入口拒绝目标工作树归属：Git枚举子模块主检出为common Git目录，宿主视为another user worktree；未产生合回版本。候选0f02a3ba79d7c1cfddd06594cda5b4f73191e984及目标119f2bb168c74129b4ba10d5895e5df3f2ac8442保留。证据 E:\RealtimeMonitoringandMultiwarehouseCollaboration\.local\zentao-delivery\items\HNF-d36478c3e0823e019d8b\round-1\backend\integration\d162b2ecabd2488b9c5e9c52f04b1a19\integration.md；恢复需宿主固定入口核实子模块主工作树别名/归属或其他已核验授权合回路径。 · 迭代 4 · 指派 DOt-hwc · 未开始 · 缺少有效工时，禅道需要正数预计剩余工时才能登记为进行中</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=49">#49</a> · B2 · 后端 · 在 smart-geo 复用已配置的 DP 客户端和后台身份，以冻结项目及公制上下文按业务井 ID 只读获取 FMI 数组，严格校验全部 md 并实现滑动窗口裂缝密度计算；产出起止深度、步长、样本数、数量/m 单位及样本供 B3 使用，不调用曲线计算服务，不修改 DP。 · 待交付 · backend.integration 固定宿主入口拒绝目标工作树归属：Git枚举子模块主检出为common Git目录，宿主视为another user worktree；未产生合回版本。候选0f02a3ba79d7c1cfddd06594cda5b4f73191e984及目标119f2bb168c74129b4ba10d5895e5df3f2ac8442保留。证据 E:\RealtimeMonitoringandMultiwarehouseCollaboration\.local\zentao-delivery\items\HNF-d36478c3e0823e019d8b\round-1\backend\integration\d162b2ecabd2488b9c5e9c52f04b1a19\integration.md；恢复需宿主固定入口核实子模块主工作树别名/归属或其他已核验授权合回路径。 · 迭代 4 · 指派 DOt-hwc · 未开始 · 缺少有效工时，禅道需要正数预计剩余工时才能登记为进行中</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=50">#50</a> · B3 · 后端 · 在 smart-geo 实现 POST /trigger 的准入、输出占用、冻结快照和任务中心根/逐井叶子注册；扩展现有命令分发执行 FRACTURE_DENSITY 叶子，以 B2 计算并暂存 DoubleArray 和 CalculationTaskResult，处理 START/STOP、稳定注册键、命令 ACK、状态上报及重试保留，交 B4 根收尾；复用 SDK/MQ，不修改任务中心。 · 待交付 · backend.integration 固定宿主入口拒绝目标工作树归属：Git枚举子模块主检出为common Git目录，宿主视为another user worktree；未产生合回版本。候选0f02a3ba79d7c1cfddd06594cda5b4f73191e984及目标119f2bb168c74129b4ba10d5895e5df3f2ac8442保留。证据 E:\RealtimeMonitoringandMultiwarehouseCollaboration\.local\zentao-delivery\items\HNF-d36478c3e0823e019d8b\round-1\backend\integration\d162b2ecabd2488b9c5e9c52f04b1a19\integration.md；恢复需宿主固定入口核实子模块主工作树别名/归属或其他已核验授权合回路径。 · 迭代 4 · 指派 DOt-hwc · 未开始 · 缺少有效工时，禅道需要正数预计剩余工时才能登记为进行中</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=51">#51</a> · B4 · 后端 · 在 smart-geo 的现有根任务 FINALIZE 和案例曲线发布链路接入 FRACTURE_DENSITY，校验整批叶子结果及冻结输出计划，全批成功后一次发布到目标案例本地数据集；实现覆盖版本保护、重放幂等、失败/终止回收及补偿，保留重试仍需使用的样本，向 B5 交付真实发布清单和终态。 · 待交付 · backend.integration 固定宿主入口拒绝目标工作树归属：Git枚举子模块主检出为common Git目录，宿主视为another user worktree；未产生合回版本。候选0f02a3ba79d7c1cfddd06594cda5b4f73191e984及目标119f2bb168c74129b4ba10d5895e5df3f2ac8442保留。证据 E:\RealtimeMonitoringandMultiwarehouseCollaboration\.local\zentao-delivery\items\HNF-d36478c3e0823e019d8b\round-1\backend\integration\d162b2ecabd2488b9c5e9c52f04b1a19\integration.md；恢复需宿主固定入口核实子模块主工作树别名/归属或其他已核验授权合回路径。 · 迭代 4 · 指派 DOt-hwc · 未开始 · 缺少有效工时，禅道需要正数预计剩余工时才能登记为进行中</li><li><a href="http://127.0.0.1:8088/index.php?m=task&amp;f=view&amp;taskID=52">#52</a> · B5 · 后端 · 在 smart-geo 复用现有 UAA CurveCalcFinished 通知发送链路，消费 B4 的最终状态和实际发布清单，仅向冻结发起人发送绑定任务项目的成功或失败完成消息；验证真实外层消息、extraInfo 和现有曲线查询结果闭环，不开发前端自动展示。 · 待交付 · backend.integration 固定宿主入口拒绝目标工作树归属：Git枚举子模块主检出为common Git目录，宿主视为another user worktree；未产生合回版本。候选0f02a3ba79d7c1cfddd06594cda5b4f73191e984及目标119f2bb168c74129b4ba10d5895e5df3f2ac8442保留。证据 E:\RealtimeMonitoringandMultiwarehouseCollaboration\.local\zentao-delivery\items\HNF-d36478c3e0823e019d8b\round-1\backend\integration\d162b2ecabd2488b9c5e9c52f04b1a19\integration.md；恢复需宿主固定入口核实子模块主工作树别名/归属或其他已核验授权合回路径。 · 迭代 4 · 指派 DOt-hwc · 未开始 · 缺少有效工时，禅道需要正数预计剩余工时才能登记为进行中</li></ul></details></td><td data-label="快照待回写">5</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=5">Bug #5 多井柱状图未选井时显示重复的选井提示（E2E 复测）</a></td><td data-label="状态"><span class="status status--pending">待验证</span></td><td data-label="最后记录步骤">前端镜像发布</td><td data-label="范围与执行记录">纯前端（AI 研判）；页面验收失败；前端合回 micro-double-sweet-spot@398fc1c860c4d2897c3f92605640b19beba80919；前端 Git 推送待完成；前端镜像发布已跳过，待验证</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=6">Bug #6 曲线校验详情页显示多余的图表刷新图标</a></td><td data-label="状态"><span class="status status--pending">待验证</span></td><td data-label="最后记录步骤">前端镜像发布</td><td data-label="范围与执行记录">纯前端（AI 研判）；页面验收失败；前端 Git 推送待完成；前端镜像发布已跳过，待验证</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=7">Bug #7 曲线校验详情页显示多余的图表刷新图标</a></td><td data-label="状态"><span class="status status--blocked">阻断</span></td><td data-label="最后记录步骤">前端编码</td><td data-label="范围与执行记录">等待范围判定</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=10">Bug #10 曲线校验详情页显示多余的图表刷新图标</a></td><td data-label="状态"><span class="status status--blocked">阻断</span></td><td data-label="最后记录步骤">前端编码</td><td data-label="范围与执行记录">等待范围判定</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=11">Bug #11 曲线校验详情页显示多余的图表刷新图标</a></td><td data-label="状态"><span class="status status--pending">待验证</span></td><td data-label="最后记录步骤">前端镜像发布</td><td data-label="范围与执行记录">纯前端（AI 研判）；页面验收失败；前端合回 tet-smart-log@1895315a2e8f1193d642a3c01863c537e8450e53；前端 Git 远端已核验 tet-smart-log@1895315a2e8f1193d642a3c01863c537e8450e53；前端镜像已推送 Harbor hzhub.tracyenergy.cn:6443/internalrd/tet-micro-data-pool-web-new:870ceb7e49836b74322d5716-zentao-ai-development（sha256:9f9c4f1415b6090bea27f5a005b15c22c8a222523c1dbe8ca900cde04c81f8b2）；前端已在 Rancher 更新 internalrd/cnooced-suite-web，1 个 Pod 已就绪</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=12">Bug #12 交会图页面「单井柱状图」和「异常点清单」标题字号偏大、字重偏粗</a></td><td data-label="状态"><span class="status status--neutral">主动停跑</span></td><td data-label="最后记录步骤">前端计划</td><td data-label="范围与执行记录">纯前端（AI 研判）</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=13">Bug #13 交会图页面「单井柱状图」和「异常点清单」标题字号偏大、字重偏粗</a></td><td data-label="状态"><span class="status status--pending">待验证</span></td><td data-label="最后记录步骤">前端镜像发布</td><td data-label="范围与执行记录">纯前端（AI 研判）；页面验收已跳过；前端 Git 推送待完成；前端镜像发布已跳过，待验证</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=14">Bug #14 交会图页面「单井柱状图」和「异常点清单」标题字号偏大、字重偏粗</a></td><td data-label="状态"><span class="status status--pending">待验证</span></td><td data-label="最后记录步骤">前端镜像发布</td><td data-label="范围与执行记录">纯前端（AI 研判）；页面验收失败；前端合回 tet-smart-log@335881fa2f6426cd023ac52b59451af3c6a508b5；前端 Git 远端已核验 tet-smart-log@335881fa2f6426cd023ac52b59451af3c6a508b5；前端镜像发布已跳过，待验证</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+<tr><td data-label="禅道工单"><a href="http://127.0.0.1:8088/index.php?m=bug&amp;f=view&amp;bugID=15">Bug #15 测试测试</a></td><td data-label="状态"><span class="status status--pending">待补材料</span></td><td data-label="最后记录步骤">材料评审</td><td data-label="范围与执行记录">等待范围判定</td><td data-label="拆分任务记录">—</td><td data-label="快照待回写">—</td></tr>
+</tbody></table></div></section>
+</main>
+</body>
+</html>

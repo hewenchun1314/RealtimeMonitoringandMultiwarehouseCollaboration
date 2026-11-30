@@ -104,6 +104,13 @@ class WorkflowTests(WorkflowFixture):
         self.assertIn('m=bug&amp;f=view&amp;bugID=2">Bug #2 Fixture 2</a>', board)
         self.assertIn('m=story&amp;f=view&amp;storyID=2">需求 #2 Fixture 2</a>', board)
         self.assertIn('<h2>排队中 <span>2</span></h2>', board)
+        self.assertIn('<dt>排队中</dt><dd>2</dd>', board)
+        self.assertIn('<h2>执行中 <span>0</span></h2>', board)
+        self.assertIn('<h2>已收尾 <span>0</span></h2>', board)
+        self.assertIn('暂无执行中的工单', board)
+        self.assertIn('aria-label="排队中工单占比" value="2" max="2"', board)
+        self.assertIn('data-label="禅道工单"', board)
+        self.assertIn('http-equiv="refresh" content="30"', board)
 
     def test_baseline_stale_partial_and_case_sensitive_queue(self):
         self.assertEqual(self.scan('initial', [self.row(1)])['status'], 'baseline')

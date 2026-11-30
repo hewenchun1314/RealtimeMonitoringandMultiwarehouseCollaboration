@@ -297,6 +297,23 @@ fetch(new URLSearchParams(location.search).get('api')).then(response => response
         return self.record('attempt_finish', attempt_id=attempt['attempt_id'], outcome='success',
                            summary=stage, evidence=evidence, **fields)
 
+    def test_status_board_shows_active_stage_and_verified_progress(self):
+        self.begin_drill('frontend_only', '纯前端')
+        first = self.record('attempt_start', stage='material_check')
+        board = publish_status(self.database, self.config)
+        self.assertIn('材料评审（第 1 次尝试）', board.read_text(encoding='utf-8'))
+        self.assertIn('等待确定执行路线', board.read_text(encoding='utf-8'))
+        for stage, attempt in (('material_check', first), ('split', None)):
+            attempt = attempt or self.record('attempt_start', stage=stage)
+            self.assertEqual(self.finish(stage, attempt, self.evidence(stage, attempt))['outcome'], 'success')
+
+        next_stage = 'frontend.design'
+        self.assertEqual(self.record('attempt_start', stage=next_stage)['status'], 'attempt_started')
+        html = publish_status(self.database, self.config).read_text(encoding='utf-8')
+        self.assertIn('前端设计（第 1 次尝试）', html)
+        self.assertIn('aria-label="需求 #17 Show status 已通过步骤" value="2" max="10"', html)
+        self.assertIn('已通过 2 / 10 步', html)
+
     def drill(self, scope, mark, *, streamlined=False):
         self.begin_drill(scope, mark)
         completed = []

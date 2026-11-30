@@ -10,20 +10,27 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
 
-from ledger import Ledger, STAGE_NAMES
+from ledger import Ledger, STAGE_NAMES, workflow_stages
 from route_evidence import delivery_summary
 from route_execution import read_history
 
 
+ACTIVE_STATES = ('reserved', 'bound', 'running', 'closing')
+QUEUE_STATES = ('queued', 'dispatch_uncertain')
 SECTIONS = (
-    ('执行中', ('reserved', 'bound', 'running', 'closing')),
-    ('排队中', ('queued', 'dispatch_uncertain')),
-    ('已收尾', ('completed',)),
+    ('执行中', ACTIVE_STATES, 'active'),
+    ('排队中', QUEUE_STATES, 'queued'),
+    ('已收尾', ('completed',), 'complete'),
 )
 STATES = {
     'reserved': '已领取', 'bound': '待启动', 'running': '执行中', 'closing': '收尾中',
     'queued': '排队中', 'dispatch_uncertain': '待核对原会话创建回执', 'completed': '已收尾',
 }
+COLUMNS = (
+    ('禅道工单', 25), ('状态', 10), ('当前步骤', 12),
+    ('范围与交付', 33), ('拆分任务', 12), ('待回写', 8),
+)
+STATUS_TONES = {'已交付': 'done', '待验证': 'pending', '待补材料': 'pending', '阻断': 'blocked'}
 
 
 def local_time(value):
@@ -46,7 +53,19 @@ def task_progress(tasks):
             f'<ul>{"".join(details)}</ul></details>')
 
 
-def table_row(item, base_url, delivery='', tasks=()):
+def stage_progress(item, label, position, counts):
+    position = escape(position)
+    if item['state'] not in ACTIVE_STATES:
+        return position
+    if counts is None:
+        return f'<div class="stage-progress">{position}<small>等待确定执行路线</small></div>'
+    passed, total = counts
+    return (f'<div class="stage-progress">{position}'
+            f'<progress aria-label="{escape(label, quote=True)} 已通过步骤" value="{passed}" max="{total}"></progress>'
+            f'<small>已通过 {passed} / {total} 步</small></div>')
+
+
+def table_row(item, base_url, delivery='', tasks=(), stage_counts=None):
     item = dict(item)
     kind = item['kind']
     url = f'{base_url}/index.php?' + urlencode({'m': kind, 'f': 'view', f'{kind}ID': item['item_id']})
@@ -57,11 +76,14 @@ def table_row(item, base_url, delivery='', tasks=()):
         status = '待核验无人值守权限'
     if item['state'] == 'queued' and item.get('intake_retry'):
         status = item['intake_retry']
-    progress = STAGE_NAMES.get(item['stage'], '—')
+    waiting = '等待派单' if item['state'] in QUEUE_STATES else STATES.get(item['state'], '—')
+    position = STAGE_NAMES.get(item['stage'], waiting)
     if item['retry_number'] is not None:
-        progress += f'（第 {item["retry_number"] + 1} 次尝试）'
+        position += f'（第 {item["retry_number"] + 1} 次尝试）'
         if item['phase'] and item['phase'] != 'verify':
-            progress += ' → ' + STAGE_NAMES.get(item['phase'], item['phase'])
+            position += ' → ' + STAGE_NAMES.get(item['phase'], item['phase'])
+    elif item['state'] == 'running' and item['stage']:
+        position += '（等待执行）'
     pending = str(item['pending']) if item['pending'] else '—'
     if item.get('pending_reasons'):
         pending += '<br>' + '<br>'.join(escape(line) for line in item['pending_reasons'].splitlines())
@@ -69,11 +91,15 @@ def table_row(item, base_url, delivery='', tasks=()):
     if item.get('marker') and item.get('request_id'):
         marker = escape(item['marker'], quote=True)
         log = f'<br><a href="items/{marker}/dispatch.log">派单日志</a>'
-    return (
-        f'<tr><td><a href="{escape(url, quote=True)}">{escape(label)}</a></td>'
-        f'<td>{escape(status)}{log}</td><td>{escape(progress)}</td><td>{escape(delivery) or "—"}</td>'
-        f'<td>{task_progress(tasks)}</td><td>{pending}</td></tr>'
+    tone = STATUS_TONES.get(status, 'neutral')
+    cells = (
+        f'<a href="{escape(url, quote=True)}">{escape(label)}</a>',
+        f'<span class="status status--{tone}">{escape(status)}</span>{log}',
+        stage_progress(item, label, position, stage_counts),
+        escape(delivery) or '—', task_progress(tasks), pending,
     )
+    return '<tr>' + ''.join(f'<td data-label="{label}">{cell}</td>'
+                           for (label, _), cell in zip(COLUMNS, cells)) + '</tr>'
 
 
 def publish_status(database, config):
@@ -97,8 +123,25 @@ def publish_status(database, config):
             WHERE w.instance=? AND w.project_id=? AND w.kind IN ('story', 'bug')
             ORDER BY w.priority IS NULL, w.priority, w.seq''', (scope[0], scan['project_id'])).fetchall()
         store = Ledger(conn, config, datetime.now(timezone.utc))
-        summaries = {row['seq']: delivery_summary(*read_history(store, row)) for row in rows
-                     if row['config_snapshot'] and json.loads(row['config_snapshot']).get('workflow_version') == 2}
+        summaries = {}
+        stage_counts = {}
+        for row in rows:
+            if not row['config_snapshot']:
+                continue
+            snapshot = json.loads(row['config_snapshot'])
+            routed = snapshot.get('workflow_version') == 2
+            active = row['state'] in ACTIVE_STATES
+            if not routed and not active:
+                continue
+            route, history = read_history(store, row)
+            if routed:
+                summaries[row['seq']] = delivery_summary(route, history)
+            if active and (route or not routed):
+                order = route['stages'] if route else workflow_stages(snapshot['development'])
+                pending = () if row['state'] == 'closing' else (row['stage'], row['phase'])
+                end = min((order.index(stage) for stage in pending if stage in order), default=len(order))
+                passed = sum(history.get(stage, {}).get('outcome') == 'success' for stage in order[:end])
+                stage_counts[row['seq']] = (passed, len(order))
         tasks = {}
         if scan:
             for task in conn.execute('''SELECT t.*, e.reason FROM split_tasks t
@@ -107,32 +150,51 @@ def publish_status(database, config):
                     WHERE w.instance=? AND w.project_id=?
                     ORDER BY t.item_seq,t.task_key''', (scope[0], scan['project_id'])):
                 tasks.setdefault(task['item_seq'], []).append(dict(task))
+    colgroup = ''.join(f'<col style="width:{width}%">' for _, width in COLUMNS)
+    column_titles = ''.join(f'<th scope="col">{label}</th>' for label, _ in COLUMNS)
+    metrics = []
     sections = []
-    for title, states in SECTIONS:
-        selected = [item for item in rows if item['state'] in states]
-        content = ''.join(table_row(row, scope[0], summaries.get(row['seq'], ''), tasks.get(row['seq'], []))
-                          for row in selected)
+    groups = [(title, tone, [item for item in rows if item['state'] in states])
+              for title, states, tone in SECTIONS]
+    total = sum(len(selected) for _, _, selected in groups)
+    for title, group, selected in groups:
+        count = len(selected)
+        tone = ' metric--complete' if group == 'complete' else ''
+        metrics.append(f'<dl class="metric{tone}"><dt>{title}</dt><dd>{len(selected)}</dd></dl>')
+        if selected:
+            content = ''.join(table_row(row, scope[0], summaries.get(row['seq'], ''), tasks.get(row['seq'], []),
+                                        stage_counts.get(row['seq'])) for row in selected)
+            details = (
+                f'<div class="grid-scroll" role="region" aria-label="{title}工单表格" tabindex="0">'
+                f'<table><colgroup>{colgroup}</colgroup><thead><tr>{column_titles}</tr></thead>'
+                f'<tbody>{content}</tbody></table></div>'
+            )
+        else:
+            details = f'<p class="empty">暂无{title}的工单</p>'
         sections.append(
-            f'<section><h2>{title} <span>{len(selected)}</span></h2>' + (
-                f'<table><thead><tr><th>禅道工单</th><th>状态</th><th>当前步骤</th><th>范围与交付</th>'
-                f'<th>拆分任务</th><th>待回写</th></tr></thead>'
-                f'<tbody>{content}</tbody></table>' if content else '<p>暂无工单</p>'
-            ) + '</section>'
+            f'<section class="items items--{group}"><div class="section-head">'
+            f'<h2>{title} <span>{count}</span></h2>'
+            f'<div class="section-progress"><small>占看板工单 {count} / {total}</small>'
+            f'<progress aria-label="{title}工单占比" value="{count}" max="{max(1, total)}"></progress>'
+            f'</div></div>{details}</section>'
         )
     title = escape(config['zentao']['project_name'])
     last_scan = local_time(scan['observed_at'] if scan else None)
     enabled = '已开启' if config['monitor']['enabled'] else '已关闭'
+    history_path = database.parent.parent / 'zentao-delivery' / 'status.html'
+    history_link = ''
+    if database.parent.name == 'zentao-delivery-v2' and history_path.is_file():
+        history_link = '<a class="board-link" href="../zentao-delivery/status.html">查看历史看板</a>'
+    stylesheet = Path(__file__).with_name('status_board.css').read_text(encoding='utf-8')
     html = f'''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="30"><title>{title} · 工单进度</title>
-<style>
-body{{font:16px/1.55 system-ui,sans-serif;background:#f2f5f6;color:#183039;margin:0}}
-main{{max-width:1080px;margin:auto;padding:32px 20px}}h1{{font-size:28px;margin:0 0 10px}}
-header p,section p{{color:#52666e}}section{{background:#fff;border:1px solid #d9e3e6;border-radius:12px;padding:18px;margin:16px 0;overflow:auto}}
-h2{{font-size:19px;margin:0 0 12px}}h2 span{{background:#e3efee;color:#145851;border-radius:12px;padding:2px 8px}}
-table{{border-collapse:collapse;width:100%;text-align:left}}th,td{{padding:10px;border-bottom:1px solid #e5ecee}}a{{color:#005b66}}
-</style></head><body><main><header><h1>{title} · 工单进度</h1>
-<p>接单{enabled} · 最近一次完整扫描 {last_scan}</p></header>{"".join(sections)}</main></body></html>
+<style>{stylesheet}</style></head><body><main>
+<header class="masthead"><div><p class="project">{title}</p><h1>工单进度</h1>
+<p class="meta"><span>接单{enabled}</span><span>最近一次完整扫描 {last_scan}</span></p></div>{history_link}</header>
+<div class="metrics" aria-label="工单汇总">{"".join(metrics)}</div>
+{"".join(sections)}
+</main></body></html>
 '''
     destination = database.parent / 'status.html'
     with NamedTemporaryFile(mode='w', encoding='utf-8', dir=destination.parent, delete=False) as tmp:
