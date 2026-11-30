@@ -2,6 +2,8 @@
 
 import json
 
+from backend_dependencies import backend_services
+from branch_check import planned_applications, valid_target
 from delivery_scope import resolve_split, route_stages
 from deploy_state import DEPLOY_STAGE, FRONTEND_DEPLOY_STAGE, GIT_PUSH_STAGES, configured_targets, frontend_release_config
 from ledger import workflow_stages
@@ -15,16 +17,42 @@ def is_routed(item):
     return snapshot(item).get('workflow_version') == 2
 
 
+def is_streamlined_bug(item):
+    if 'kind' not in item.keys() or item['kind'] != 'bug':
+        return False
+    config = snapshot(item)
+    return config.get('workflow_version') == 2 and config.get('runtime', {}).get('streamlined_bug_intake') is True
+
+
 def invalidate_repaired_outputs(stages, phase, route):
     if not route or phase not in route['stages']:
         return
     order = route['stages']
     side = phase.partition('.')[0]
     for stage in order[order.index(phase) + 1:]:
+        if stage == 'frontend.integration' and route.get('post_merge_e2e'):
+            continue
         if (stage.partition('.')[0] == side or
                 (side in ('backend', 'handoff') and stage in (
                     'handoff', 'frontend.e2e', 'frontend.integration', 'frontend.push', FRONTEND_DEPLOY_STAGE))):
             stages.pop(stage, None)
+
+
+def replay_main_repair(stages, route, versions):
+    """Keep the original integration attempt and advance its effective target versions."""
+    if not (route or {}).get('post_merge_e2e'):
+        return
+    merged = stages['frontend.integration']
+    for name in ('frontend.unit_test', 'frontend.code_review', 'frontend.e2e', 'frontend.push', FRONTEND_DEPLOY_STAGE):
+        stages.pop(name, None)
+    previous = merged['evidence']['merged_versions']
+    bases = (merged['evidence'].get('main_repair_base_versions', previous)
+             if previous == versions else previous)
+    stages['frontend.integration'] = {**merged, 'evidence': {
+        **merged['evidence'], 'versions': versions, 'merged_versions': versions,
+        'task_changed_merges': [], 'main_workspace_repair': True,
+        'main_repair_base_versions': bases,
+    }}
 
 
 def read_history(store, item):
@@ -50,6 +78,8 @@ def read_history(store, item):
             if phase['phase'] == 'split':
                 route = phase['route']
                 stages = {name: receipt for name, receipt in stages.items() if name == 'material_check'}
+            elif phase.get('frontend_main_repair_versions'):
+                replay_main_repair(stages, route, phase['frontend_main_repair_versions'])
             else:
                 invalidate_repaired_outputs(stages, phase['phase'], route)
             stages[phase['phase']] = {'stage': phase['phase'], 'outcome': 'success',
@@ -61,7 +91,8 @@ def read_history(store, item):
         result = json.loads(record['result'])
         if result.get('route_revision'):
             continue
-        if record['outcome'] == 'success' and stage == 'split':
+        route_stage = stage == 'split' or (stage == 'material_check' and is_streamlined_bug(item))
+        if record['outcome'] == 'success' and route_stage and 'route' in result:
             route = result['route']
         outcome = 'failed' if record['outcome'] == 'timed_out' else record['outcome']
         entry = {'stage': stage, 'outcome': outcome,
@@ -69,6 +100,8 @@ def read_history(store, item):
                  'ended_at': record['ended_at'], 'retries': record['retry_number']}
         if 'terminal_step' in result:
             entry['terminal_step'] = result['terminal_step']
+        if 'release_versions' in result:
+            entry['release_versions'] = result['release_versions']
         if result.get('task_blockers'):
             entry['task_blockers'] = result['task_blockers']
         if result.get('contract_revision_pending'):
@@ -91,8 +124,7 @@ def contract_revision_pending(stages):
     return any(receipt.get('contract_revision_pending') for receipt in stages.values())
 
 
-def stage_evidence(store, item, stage):
-    _, stages = read_history(store, item)
+def successful_evidence(stages, stage):
     if stage.endswith(('.plan', '.coding')) and contract_revision_pending(stages):
         return None
     step = stages.get(stage)
@@ -101,11 +133,27 @@ def stage_evidence(store, item, stage):
     return None
 
 
+def stage_evidence(store, item, stage):
+    _, stages = read_history(store, item)
+    return successful_evidence(stages, stage)
+
+
+def repository_plan(store, item, side, *, history=None):
+    route, stages = read_history(store, item) if history is None else history
+    if is_streamlined_bug(item):
+        if route and not contract_revision_pending(stages):
+            return route['intake_repository_plan'].get(side)
+        return None
+    return successful_evidence(stages, side + '.plan')
+
+
 def stages_for(store, item, route=None):
     if not is_routed(item):
         return workflow_stages(snapshot(item)['development'])
     route = route or get_split(store, item)
-    return route['stages'] if route else ('material_check', 'split')
+    if route:
+        return route['stages']
+    return ('material_check',) if is_streamlined_bug(item) else ('material_check', 'split')
 
 
 def handoff_tasks(route):
@@ -176,17 +224,68 @@ def split_result(store, item, evidence, *, revision=False):
     if not isinstance(evidence, dict):
         raise ValueError('Split evidence must be an object')
     config = snapshot(item)
-    route = resolve_split(config, {**evidence, 'material': reviewed['material']})
-    route['e2e_enabled'] = config.get('e2e', {}).get('enabled', True)
-    route['stages'] = list(route_stages(route['scope'], e2e_enabled=route['e2e_enabled'],
-                                       deploy_enabled=bool(configured_targets(config)),
-                                       frontend_deploy_enabled=frontend_release_config(config).get('enabled', False),
-                                       git_push_enabled=config.get('runtime', {}).get('git_push_enabled', False)))
+    if is_streamlined_bug(item):
+        route = bug_intake_route(config, evidence, reviewed['material'])
+    else:
+        route = configure_route(config, resolve_split(config, {**evidence, 'material': reviewed['material']}))
     if revision:
         previous = get_split(store, item)
         if not previous or previous['scope'] != route['scope']:
             raise ValueError('A repair must remain within the admitted route')
     return route
+
+
+def configure_route(config, route):
+    route['e2e_enabled'] = config.get('e2e', {}).get('enabled', True)
+    if config.get('e2e', {}).get('after_integration') is True and route['scope'] != 'backend_only':
+        route['post_merge_e2e'] = True
+    route['stages'] = list(route_stages(route['scope'], e2e_enabled=route['e2e_enabled'],
+                                       post_merge_e2e=route.get('post_merge_e2e', False),
+                                       deploy_enabled=bool(configured_targets(config)),
+                                       frontend_deploy_enabled=frontend_release_config(config).get('enabled', False),
+                                       git_push_enabled=config.get('runtime', {}).get('git_push_enabled', False),
+                                       streamlined_intake='intake_repository_plan' in route))
+    return route
+
+
+def bug_intake_route(config, evidence, material):
+    if not isinstance(evidence, dict):
+        raise ValueError('Bug intake evidence must be an object')
+    repositories = evidence.get('repositories')
+    if not isinstance(repositories, dict) or not repositories or repositories.keys() - {'frontend', 'backend'}:
+        raise ValueError('Bug intake requires configured frontend or backend repositories')
+    configured = {
+        'frontend': config['development'].get('frontend_bundle', {}).get('applications', {}),
+        'backend': backend_services(config),
+    }
+    acceptance = evidence.get('acceptance')
+    if isinstance(acceptance, dict) and acceptance.keys() != repositories.keys():
+        raise ValueError('Per-side acceptance must match the sides in Bug repositories')
+    plans = {}
+    tasks = {}
+    for side, keys in repositories.items():
+        field = 'services' if side == 'backend' else 'applications'
+        plan = {field: keys}
+        if not planned_applications(plan, side) or any(not valid_target(configured[side].get(key)) for key in keys):
+            raise ValueError(f'Bug intake requires valid configured {side} repositories')
+        plans[side] = {**plan, 'task_repositories': {side: keys}}
+        criteria = acceptance[side] if isinstance(acceptance, dict) else acceptance
+        tasks[side] = {'id': side, 'description': f'{side} Bug 修复', 'acceptance': criteria}
+    fullstack = len(tasks) == 2
+    depends = evidence.get('depends_on_backend', fullstack)
+    if type(depends) is not bool or (depends and not fullstack):
+        raise ValueError('Only a cross-side Bug can have a frontend dependency on backend changes')
+    if depends:
+        tasks['frontend']['depends_on'] = ['backend']
+        tasks['backend']['joint_acceptance'] = True
+        plans['frontend']['task_repositories']['backend'] = plans['frontend']['applications']
+    scope = 'fullstack' if fullstack else next(iter(tasks)) + '_only'
+    route = resolve_split(config, {**evidence, 'material': material, 'ai_scope': scope,
+                                  'rationale': 'Bug 接单已核对目标仓库和验收条件',
+                                  'tasks': {side: [task] for side, task in tasks.items()}})
+    if route['scope'] != scope:
+        raise ValueError('Bug repositories must match the configured or declared delivery scope')
+    return configure_route(config, {**route, 'intake_repository_plan': plans})
 
 
 def v2_repair(stage, data, route):
@@ -211,7 +310,8 @@ def v2_repair(stage, data, route):
         phases.append(owner + '.code_review')
     if name == 'integration':
         acceptance = owner + ('.e2e' if owner == 'frontend' else '.acceptance')
-        if acceptance in route['stages']:
+        if (acceptance in route['stages'] and
+                not (owner == 'frontend' and route.get('post_merge_e2e'))):
             phases.append(acceptance)
     if joint and owner == 'backend':
         phases.extend(('backend.acceptance', 'backend.integration'))

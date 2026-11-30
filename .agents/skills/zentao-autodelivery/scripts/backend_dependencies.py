@@ -1,29 +1,10 @@
 """Resolve contract references and protect upstream repositories in work-item workers."""
 
-import json
-from os import environ
 from os.path import expandvars
 from pathlib import Path
 import subprocess
 
 from material_sync import requirement_checkout
-
-
-def codex_directory():
-    return Path(environ.get('CODEX_HOME') or Path.home() / '.codex')
-
-
-def worker_permission_options(protected_roots, writable_roots):
-    if any(root.is_relative_to(protected) for root in writable_roots for protected in protected_roots):
-        raise ValueError('A writable worker root is inside a read-only dependency')
-    filesystem = {':root': 'read', ':tmpdir': 'write'}
-    filesystem.update({path.as_posix(): 'write' for path in writable_roots})
-    filesystem.update({path.as_posix(): 'read' for path in protected_roots})
-    entries = ','.join(f'{json.dumps(path, ensure_ascii=False)}="{access}"' for path, access in filesystem.items())
-    return ['-c', 'default_permissions="zentao_delivery"',
-            '-c', 'permissions.zentao_delivery.filesystem={' + entries + '}',
-            '-c', 'permissions.zentao_delivery.network.enabled=true',
-            '-c', 'windows.sandbox="mxc"']
 
 
 def writable_dependencies(config):
@@ -136,8 +117,6 @@ def worker_roots(configs, config_directory, project_root, codex_directory):
     git_roots = set(git_metadata_roots(configs, config_directory))
     requirements = {requirement_checkout(config, config_directory) for config in configs
                     if config.get('runtime', {}).get('sync_requirement_before_review')} - {None}
-    if not roots and not git_roots and not requirements:
-        return [], []
     granted = {root for _, root in set.intersection(*dependency_writes)}
     protected = (roots - granted) | requirements
     writable.update(root for root in granted | git_roots if not any(
