@@ -13,7 +13,7 @@ from contextlib import closing
 import subprocess
 
 from branch_check import inspect_repository, is_repo_root, source_refs
-from development_git import relative_files
+from development_git import overlapping_paths, relative_files
 from stage_runner import write_json
 
 DIAGNOSTICS = ContextVar('host_git_diagnostics', default=None)
@@ -34,7 +34,7 @@ def diagnostic(process):
 
 
 
-def git(root, *args, deadline, allowed=(0,), env=None):
+def git(root, *args, deadline, allowed=(0,), env=None, raw=False, keep_output=False):
     budget = (datetime.fromisoformat(deadline) - datetime.now(timezone.utc)).total_seconds()
     if budget <= 0:
         raise ValueError('The original host Git deadline elapsed')
@@ -50,7 +50,7 @@ def git(root, *args, deadline, allowed=(0,), env=None):
     if process.returncode not in allowed:
         raise ValueError('Git operation failed (exit ' + str(process.returncode) + '); hooks/checks remain enabled'
                          + ('; diagnostics: ' + log if log else ''))
-    return process.stdout.strip() if process.returncode == 0 else None
+    return (process.stdout if raw else process.stdout.strip()) if process.returncode == 0 or keep_output else None
 
 
 def common_directory(source, deadline):
@@ -78,6 +78,21 @@ def tracked_dirty(root, deadline):
                     '--ignore-submodules=untracked', deadline=deadline))
 
 
+def active_git_operation(root, deadline):
+    directory = Path(git(root, 'rev-parse', '--absolute-git-dir', deadline=deadline))
+    return any((directory / name).exists() for name in (
+        'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'))
+
+
+def has_local_work(root, deadline):
+    if tracked_dirty(root, deadline):
+        return True
+    # Git status deliberately skips assume-unchanged and sparse index entries.
+    # Treat them as local state before choosing a checkout or merge strategy.
+    records = git(root, 'ls-files', '-v', '-z', deadline=deadline, raw=True)
+    return any(row and (row[0] == 'S' or row[0].islower()) for row in records.split('\0'))
+
+
 def validate_worktree(proof, deadline):
     root = Path(proof['worktree']).resolve()
     source = Path(proof['source_root'])
@@ -94,7 +109,7 @@ def validate_worktree(proof, deadline):
 
 
 @contextmanager
-def hooks(root, journal, deadline):
+def hooks(root, journal, deadline, *, selected_files=None):
     """Observe real hook exit codes, including post hooks Git itself ignores."""
     actual = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks', deadline=deadline))
     wrappers = journal / 'hook-forwarders'
@@ -110,13 +125,20 @@ def hooks(root, journal, deadline):
         for hook in actual.iterdir():
             if not hook.is_file() or hook.name.endswith('.sample') or not os.access(hook, os.X_OK):
                 continue
+            guard = ''
+            if selected_files is not None and hook.name in ('pre-commit', 'prepare-commit-msg', 'commit-msg'):
+                exclusions = ' '.join(shlex.quote(':(exclude,top,literal)' + file) for file in selected_files)
+                guard = ('if [ "$status" = 0 ]; then\n'
+                         '  (unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; '
+                         'git diff --cached --quiet -- . ' + exclusions + ')\n'
+                         '  status=$?\nfi\n')
             script = ("#!/bin/sh\n"
                       "if [ \"$ZENTAO_PARENT_GIT_CONFIG_PRESENT\" = 1 ]; then\n"
                       "  export GIT_CONFIG_PARAMETERS=\"$ZENTAO_PARENT_GIT_CONFIG_PARAMETERS\"\n"
                       "else unset GIT_CONFIG_PARAMETERS; fi\n"
                       + 'printf \'%s\\0\' "$@" > ' + shlex.quote((reports / (hook.name + '.args')).as_posix()) + '\n'
                       + shlex.quote(hook.resolve().as_posix()) + ' "$@"\n'
-                      + 'status=$?\nprintf \"%s\\n\" "$status" > '
+                      + 'status=$?\n' + guard + 'printf \"%s\\n\" "$status" > '
                       + shlex.quote((reports / (hook.name + '.exit')).as_posix()) + '\nexit "$status"\n')
             wrapper = wrappers / hook.name
             wrapper.write_text(script, encoding='utf-8', newline='\n')
@@ -249,7 +271,87 @@ def prepare(proof, context, key, database, journal, payload=None):
     return inspected
 
 
+def validate_main_checkout(proof, deadline):
+    root = Path(proof['source_root'])
+    ref = 'refs/heads/' + proof['target_branch']
+    if (Path(proof['worktree']) != root or not is_repo_root(root)
+            or git(root, 'symbolic-ref', '--quiet', 'HEAD', allowed=(0, 1), deadline=deadline) != ref):
+        raise ValueError('The main checkout is not on the configured target branch')
+    return root, git(root, 'rev-parse', '--verify', ref, deadline=deadline)
+
+
+def tracked_changes(root, deadline, *, cached=False):
+    args = ('--cached',) if cached else ()
+    return set(git(root, 'diff', *args, '--name-only', '--no-renames', '--ignore-submodules=untracked', '-z',
+                   deadline=deadline, raw=True).split('\0')) - {''}
+
+
+def committed_paths(root, before, after, deadline):
+    return set(git(root, 'diff', '--name-only', '--no-renames', '-z', before, after,
+                   deadline=deadline, raw=True).split('\0')) - {''}
+
+
+def main_commit(proof, entry, context, operation, key, journal):
+    deadline = context['deadline_at']
+    root, head = validate_main_checkout(proof, deadline)
+    selected = entry['files']
+    baseline = set(entry['baseline_dirty'])
+    if overlapping_paths(selected, baseline):
+        raise ValueError('Requested repair files overlap pre-existing main checkout changes')
+    ensure_hooks(root, root, deadline)
+    marker = 'Codex-Host-Git: ' + operation + '/' + key
+    effect = journal / 'commit.json'
+    if head != entry['expected_head']:
+        body = git(root, 'log', '-1', '--format=%B', deadline=deadline)
+        parent = git(root, 'rev-parse', 'HEAD^', deadline=deadline)
+        if not effect.is_file() or marker not in body.splitlines() or parent != entry['expected_head']:
+            raise ValueError('The main checkout HEAD changed outside this host operation')
+        return {'status': 'candidate_retest_required', 'candidate': head, 'failed_hooks': failed_hooks(journal),
+                'reason': 'Recovered a repair commit; verify hooks and rerun checks on this SHA'}
+    if relative_files(root, selected) != entry['fingerprints']:
+        raise ValueError('Requested repair files changed after the sandbox request')
+    staged = tracked_changes(root, deadline, cached=True)
+    unstaged = tracked_changes(root, deadline)
+    if (staged | unstaged) - set(selected) - baseline:
+        raise ValueError('Unexpected tracked or staged changes outside the repair files require reconciliation')
+    if not selected:
+        if entry.get('needs_retest') and not str(entry.get('verification', '')).strip():
+            raise ValueError('Rerun checks and supply verification before confirming this repair')
+        if head != proof['base_commit'] and (git(root, 'rev-parse', 'HEAD^', deadline=deadline) != proof['base_commit']
+                or committed_paths(root, proof['base_commit'], head, deadline) - set(entry.get('confirmed_files', []))):
+            raise ValueError('The recorded repair does not exclusively cover its authorized paths and base')
+        rerun_post_hooks(root, entry.get('failed_hooks', []), journal, deadline, entry.get('failed_hook_args'))
+        if (tracked_changes(root, deadline, cached=True) | tracked_changes(root, deadline)) - baseline:
+            return {'status': 'candidate_retest_required', 'candidate': head,
+                    'reason': 'The original hook added tracked changes; reconcile and rerun checks'}
+        return {'status': 'verified', 'candidate': head}
+    untracked = set(git(root, 'ls-files', '--others', '--exclude-standard', '-z', deadline=deadline, raw=True).split('\0'))
+    if new_files := sorted(set(selected) & untracked):
+        git(root, 'add', '--intent-to-add', '--', *new_files, deadline=deadline)
+    write_json(effect, {'expected_head': head, 'files': selected, 'marker': marker})
+    try:
+        with hooks(root, journal, deadline, selected_files=selected) as (opts, env):
+            git(root, '--literal-pathspecs', *opts, 'commit', '--only', '-m', entry['message'], '-m', marker,
+                '--', *selected, deadline=deadline, env=env)
+    except (ValueError, subprocess.TimeoutExpired):
+        _, after = validate_main_checkout(proof, deadline)
+        if after == head:
+            raise
+        return {'status': 'candidate_retest_required', 'candidate': after,
+                'reason': 'The repair commit took effect but a hook or post-commit check failed; rerun checks',
+                'failed_hooks': failed_hooks(journal)}
+    _, after = validate_main_checkout(proof, deadline)
+    if (git(root, 'rev-parse', 'HEAD^', deadline=deadline) != head
+            or committed_paths(root, head, after, deadline) - set(selected) or relative_files(root, selected) != entry['fingerprints']
+            or (tracked_changes(root, deadline, cached=True) | tracked_changes(root, deadline)) - baseline):
+        return {'status': 'candidate_retest_required', 'candidate': after,
+                'reason': 'A hook changed the planned repair; reconcile files and rerun checks'}
+    return {'status': 'verified', 'candidate': after}
+
+
 def commit(proof, entry, context, operation, key, journal):
+    if proof.get('main_repair'):
+        return main_commit(proof, entry, context, operation, key, journal)
     deadline = context['deadline_at']
     root, head = validate_worktree(proof, deadline)
     ensure_hooks(Path(proof['source_root']), root, deadline)
@@ -311,6 +413,133 @@ def commit(proof, entry, context, operation, key, journal):
     return {'status': 'verified', 'candidate': after}
 
 
+def integrate_checkout(source, root, proof, tip, journal, key, deadline, payload, earlier_effect):
+    from development_git_overlay import (matches_parked_overlay, prepare_overlay, park_overlay, restore_original_overlay,
+                                         restore_overlay, verify_overlay)
+
+    branch = 'refs/heads/' + proof['target_branch']
+    candidate = proof['candidate']
+    effect = journal / 'integration.json'
+    planned = {'target': branch, 'candidate': candidate, 'before': tip, 'worktree': str(root)}
+    if active_git_operation(root, deadline):
+        raise ValueError('Another Git operation is using the target checkout')
+    prior_failed = payload.get('failed_hooks', {}).get(key) or failed_hooks(journal)
+    contained = git(source, 'merge-base', '--is-ancestor', candidate, tip, deadline=deadline, allowed=(0, 1)) is not None
+    if not contained:
+        # A fresh merge invokes its own merge/commit hooks. Only a failed checkout
+        # ran outside that command and still needs its original dispatch.
+        prior_failed = [name for name in prior_failed if name == 'post-checkout']
+    result = {'status': 'verified', 'candidate': candidate, 'target_before': tip}
+    if contained and not prior_failed:
+        if (earlier_effect or key in payload.get('needs_retest', [])) and not str(payload.get('verification', '')).strip():
+            return {**result, 'status': 'integration_retest_required', 'merged': tip, 'worktree': str(root),
+                    'reason': 'Verify interrupted integration and retest this merged revision'}
+        return {**result, 'merged': tip, 'already_contained': True}
+    def on_target():
+        return git(root, 'symbolic-ref', '--quiet', 'HEAD', deadline=deadline, allowed=(0, 1)) == branch
+
+    if not on_target() or git(root, 'rev-parse', 'HEAD', deadline=deadline) != tip:
+        raise ValueError('The checked-out target or its tip changed before integration')
+
+    merge_target = candidate
+    expected = tip if contained else candidate
+    divergent = not contained and git(root, 'merge-base', '--is-ancestor', tip, candidate,
+                                      deadline=deadline, allowed=(0, 1)) is None
+    decisions = payload.get('resolutions', {}).get(key, {})
+    if divergent:
+        expected = git(root, 'merge-tree', '--write-tree', '--no-messages', tip, candidate,
+                       deadline=deadline, allowed=(0, 1))
+        if expected is None:
+            from development_git_history import reviewed_history_merge
+            merge_target = reviewed_history_merge(source, tip, candidate, journal, Path(proof['worktree']).parent,
+                                                  decisions, deadline)
+            expected = merge_target
+            divergent = False
+    tree = git(root, 'rev-parse', expected + '^{tree}', deadline=deadline)
+    overlay = journal / 'overlay'
+    preserve = root == source and has_local_work(root, deadline)
+    native = None
+    if preserve and not divergent and not prior_failed and not contained:
+        from development_git_native import native_fingerprint_if_disjoint
+        native = native_fingerprint_if_disjoint(root, tip, merge_target, deadline)
+        if native:
+            preserve = False
+            planned['local_fingerprint'] = native
+            planned['merge_target'] = merge_target
+    if preserve:
+        prepare_overlay(root, tip, tree, overlay, deadline, resolutions=decisions)
+    ensure_hooks(source, root, deadline)
+    write_json(effect, {**planned, 'phase': 'merge', 'prediction': tree})
+    if preserve:
+        park_overlay(root, overlay, deadline)
+
+    def unexpected_changes():
+        if preserve:
+            return not matches_parked_overlay(root, overlay, deadline)
+        return not native and tracked_dirty(root, deadline)
+
+    try:
+        if native:
+            from development_git_native import fingerprint
+            if fingerprint(root, deadline) != native:
+                raise ValueError('Local modifications changed before fast-forward')
+        if unexpected_changes() or git(root, 'rev-parse', 'HEAD', deadline=deadline) != tip:
+            raise ValueError('Integration inputs changed before the original Git hooks ran')
+        if prior_failed:
+            rerun_post_hooks(root, prior_failed, journal, deadline,
+                             payload.get('failed_hook_args', {}).get(key) or failed_hook_args(journal),
+                             checkout_source=source)
+            if unexpected_changes():
+                raise ValueError('The rechecked original integration hook modified tracked files')
+        if not contained:
+            with hooks(root, journal, deadline) as (opts, env):
+                if not on_target() or git(root, 'rev-parse', 'HEAD', deadline=deadline) != tip:
+                    raise ValueError('The checked-out branch or baseline changed before merge')
+                strategy = ['--no-ff', '--no-edit'] if divergent else ['--ff-only']
+                git(root, *opts, 'merge', *strategy, '--no-autostash', '--no-overwrite-ignore', merge_target,
+                    deadline=deadline, env=env)
+    except (ValueError, subprocess.TimeoutExpired):
+        merged = git(root, 'rev-parse', branch, deadline=deadline)
+        if merged == tip:
+            if (divergent and on_target()
+                    and git(root, 'rev-parse', '--verify', 'MERGE_HEAD', deadline=deadline, allowed=(0, 128)) == candidate
+                    and not tracked_changes(root, deadline) and git(root, 'write-tree', deadline=deadline) == tree):
+                git(root, 'merge', '--abort', deadline=deadline)
+            if preserve:
+                restore_original_overlay(root, overlay, deadline)
+        elif git(root, 'merge-base', '--is-ancestor', candidate, merged, deadline=deadline, allowed=(0, 1)) is not None:
+            if preserve:
+                restore_overlay(root, overlay, deadline)
+            return {**result, 'status': 'integration_retest_required', 'merged': merged, 'worktree': str(root),
+                    'reason': 'Merge took effect but an original check failed; retest this revision',
+                    'failed_hooks': failed_hooks(journal)}
+        raise
+    merged = git(root, 'rev-parse', branch, deadline=deadline)
+    if not on_target():
+        raise ValueError('The target checkout switched branches during integration')
+    correct = merged == (tip if contained else merge_target)
+    if divergent:
+        correct = (git(root, 'rev-list', '--parents', '-n', '1', merged, deadline=deadline).split()
+                   == [merged, tip, candidate] and git(root, 'rev-parse', merged + '^{tree}', deadline=deadline) == tree)
+    if preserve:
+        restored = restore_overlay(root, overlay, deadline)
+        if restored.get('additional_checkout_changes'):
+            return {**result, 'status': 'integration_retest_required', 'merged': merged, 'worktree': str(root),
+                    'reason': 'Local edits restored; additional checkout changes appeared during integration. Verify this revision.'}
+        verify_overlay(root, overlay, deadline)
+        result['overlay_verified'] = True
+    if native:
+        result['local_fingerprint'] = native
+        correct = correct and fingerprint(root, deadline) == native
+    if not correct or (not native and not preserve and tracked_dirty(root, deadline)):
+        return {**result, 'status': 'integration_retest_required', 'merged': merged, 'worktree': str(root),
+                'reason': 'The integration result differs from its predicted tree; reconcile and retest'}
+    if contained and key in payload.get('needs_retest', []) and not str(payload.get('verification', '')).strip():
+        return {**result, 'status': 'integration_retest_required', 'merged': merged,
+                'reason': 'Retest the checked merged revision and supply verification'}
+    return {**result, 'merged': merged}
+
+
 def integrate(proof, context, operation, key, journal, database, payload):
     deadline = context['deadline_at']
     source = Path(proof['source_root'])
@@ -349,59 +578,42 @@ def integrate(proof, context, operation, key, journal, database, payload):
                         owned.add(legacy)
     if len(checked) > 1 or any(path != source and path not in owned for path in checked):
         raise ValueError('The target branch is checked out in another user worktree')
-    if tracked_dirty(source, deadline):
-        raise ValueError('The source checkout has tracked/index edits; preserve and reconcile them')
     if temporary.exists() and temporary not in owned:
         raise ValueError('The integration checkout path lacks matching item ownership evidence')
-    merge_root = checked[0] if checked else temporary
-    if merge_root.exists() and tracked_dirty(merge_root, deadline):
-        return {'status': 'integration_retest_required', 'candidate': candidate, 'merged': tip,
-                'worktree': str(merge_root), 'reason': 'Clean and retest the original item-owned integration checkout'}
     effect = journal / 'integration.json'
-    contained = git(source, 'merge-base', '--is-ancestor', candidate, tip, deadline=deadline, allowed=(0, 1)) is not None
-    prior_failed = payload.get('failed_hooks', {}).get(key) or failed_hooks(journal)
-    if prior_failed:
-        if not merge_root.exists():
-            raise ValueError('The original integration hook checkout is unavailable for recheck')
-        ensure_hooks(source, merge_root, deadline)
-        rerun_post_hooks(merge_root, prior_failed, journal, deadline,
-                         payload.get('failed_hook_args', {}).get(key) or failed_hook_args(journal), checkout_source=source)
-        if tracked_dirty(merge_root, deadline):
-            return {'status': 'integration_retest_required', 'candidate': candidate, 'merged': tip,
-                    'worktree': str(merge_root), 'reason': 'The rechecked original integration hook modified tracked files'}
-    if contained:
-        if (key in payload.get('needs_retest', []) or effect.exists()) and not str(payload.get('verification', '')).strip():
-            return {'status': 'integration_retest_required', 'candidate': candidate, 'merged': tip,
-                    'worktree': str(merge_root), 'reason': 'Verify failed or interrupted integration hooks and retest this merged SHA'}
-        if merge_root != source and merge_root.exists():
-            git(source, 'worktree', 'remove', '--', str(merge_root), deadline=deadline)
-        return {'status': 'verified', 'candidate': candidate, 'merged': tip}
-    if git(source, 'merge-base', '--is-ancestor', tip, candidate, deadline=deadline, allowed=(0, 1)) is None:
-        raise ValueError('This fixed operation supports only fast-forward/already-contained results; resolve divergence through a separate controlled path')
-    if merge_root == temporary and not temporary.exists():
+    earlier_effect = effect.is_file()
+    planned = {'target': branch, 'candidate': candidate, 'before': tip}
+    original_ref = git(source, 'symbolic-ref', '--quiet', 'HEAD', deadline=deadline, allowed=(0, 1)) or 'HEAD'
+    if (proof.get('main_delivery') and not checked and not has_local_work(source, deadline)
+            and not active_git_operation(source, deadline)):
         ensure_hooks(source, source, deadline, checkout=tip)
-        temporary.parent.mkdir(parents=True, exist_ok=True)
-        write_json(ownership_path, identity)
-        write_json(effect, {'target': branch, 'candidate': candidate, 'before': tip, 'worktree': str(merge_root)})
+        write_json(effect, {**planned, 'worktree': str(source), 'phase': 'checkout'})
         with hooks(source, journal, deadline) as (opts, env):
-            git(source, *opts, 'worktree', 'add', '--', str(temporary), proof['target_branch'], deadline=deadline, env=env)
-    else:
-        write_json(effect, {'target': branch, 'candidate': candidate, 'before': tip, 'worktree': str(merge_root)})
-    ensure_hooks(source, merge_root, deadline)
-    try:
-        with hooks(merge_root, journal, deadline) as (opts, env):
-            git(merge_root, *opts, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', candidate, deadline=deadline, env=env)
-    except ValueError:
-        merged = git(source, 'rev-parse', branch, deadline=deadline)
-        if git(source, 'merge-base', '--is-ancestor', candidate, merged, deadline=deadline, allowed=(0, 1)) is not None:
-            return {'status': 'integration_retest_required', 'candidate': candidate, 'merged': merged,
-                    'worktree': str(merge_root), 'reason': 'Merge took effect but an original hook failed; fix and retest',
-                    'failed_hooks': failed_hooks(journal)}
-        raise
-    merged = git(source, 'rev-parse', branch, deadline=deadline)
-    if tracked_dirty(merge_root, deadline):
-        return {'status': 'integration_retest_required', 'candidate': candidate, 'merged': merged,
-                'worktree': str(merge_root), 'reason': 'Integration hooks changed tracked/index files; clean and retest before success'}
-    if merge_root != source:
-        git(source, 'worktree', 'remove', '--', str(merge_root), deadline=deadline)
-    return {'status': 'verified', 'candidate': candidate, 'merged': merged}
+            git(source, *opts, 'switch', '--no-guess', '--no-overwrite-ignore', '--', proof['target_branch'],
+                deadline=deadline, env=env)
+        checked = [source]
+    root = checked[0] if checked else temporary
+    if root != source and root.exists() and tracked_dirty(root, deadline):
+        return {'status': 'integration_retest_required', 'candidate': candidate, 'merged': tip, 'worktree': str(root),
+                'reason': 'Reconcile the previous changes in the item-owned integration checkout'}
+    if not root.exists():
+        if payload.get('failed_hooks', {}).get(key) or failed_hooks(journal):
+            raise ValueError('The original integration hook checkout is unavailable for recheck')
+        if git(source, 'merge-base', '--is-ancestor', candidate, tip, deadline=deadline, allowed=(0, 1)) is not None:
+            if (earlier_effect or key in payload.get('needs_retest', [])) and not str(payload.get('verification', '')).strip():
+                return {'status': 'integration_retest_required', 'candidate': candidate, 'merged': tip,
+                        'reason': 'Verify interrupted integration and retest this merged revision'}
+            return {'status': 'verified', 'candidate': candidate, 'merged': tip, 'already_contained': True,
+                    'preserved_source_ref': original_ref, 'target_before': tip}
+        ensure_hooks(source, source, deadline, checkout=tip)
+        root.parent.mkdir(parents=True, exist_ok=True)
+        write_json(ownership_path, identity)
+        write_json(effect, {**planned, 'worktree': str(root), 'phase': 'checkout'})
+        with hooks(source, journal, deadline) as (opts, env):
+            git(source, *opts, 'worktree', 'add', '--', str(root), proof['target_branch'], deadline=deadline, env=env)
+    result = integrate_checkout(source, root, proof, tip, journal, key, deadline, payload, earlier_effect)
+    if root != source and result['status'] == 'verified':
+        git(source, 'worktree', 'remove', '--', str(root), deadline=deadline)
+        if proof.get('main_delivery'):
+            result['preserved_source_ref'] = original_ref
+    return result

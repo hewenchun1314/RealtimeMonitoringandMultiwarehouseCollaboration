@@ -23,19 +23,25 @@ def planned_applications(evidence, side='frontend'):
 
 
 def branch_context(store, item):
+    from route_execution import is_streamlined_bug, repository_plan
+
     snapshot = json.loads(item['config_snapshot'])
     side, separator, _ = item['stage'].partition('.')
     legacy = not separator
     side = 'frontend' if legacy else side
     bundle = snapshot['development'].get(f'{side}_bundle', {})
     targets = backend_services(snapshot) if side == 'backend' else bundle.get('applications', {})
-    plan_stage = 'plan' if legacy else f'{side}.plan'
-    plan = store.conn.execute('''SELECT result,outcome FROM attempts WHERE item_seq=? AND stage=?
-                                 ORDER BY run_round DESC,retry_number DESC LIMIT 1''',
-                              (item['seq'], plan_stage)).fetchone()
-    applications = []
-    if plan and plan['result'] and (legacy or plan['outcome'] == 'success'):
-        applications = planned_applications(json.loads(plan['result']).get('evidence'), side) or []
+    evidence = None
+    if is_streamlined_bug(item):
+        evidence = repository_plan(store, item, side)
+    else:
+        plan_stage = 'plan' if legacy else f'{side}.plan'
+        plan = store.conn.execute('''SELECT result,outcome FROM attempts WHERE item_seq=? AND stage=?
+                                     ORDER BY run_round DESC,retry_number DESC LIMIT 1''',
+                                  (item['seq'], plan_stage)).fetchone()
+        if plan and plan['result'] and (legacy or plan['outcome'] == 'success'):
+            evidence = json.loads(plan['result']).get('evidence')
+    applications = planned_applications(evidence, side) or []
     workspace = snapshot.get('workspaces', {}).get(side)
     suffix = '' if legacy else f'-{side}'
     context = {'bundle': bundle.get('name', side), 'workspace': workspace,
@@ -167,30 +173,3 @@ def inspect_branches(context, config_directory, worktrees):
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             repositories[application] = {'status': 'inspection_failed', 'reason': str(error)}
     return repositories
-
-
-def prepare_local_worktree(context, config_directory, database, app, deadline_budget):
-    branch = context['worktree_branch']
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', app) or app not in context['branch_targets']:
-        raise ValueError('Select a configured repository from the current plan')
-    if app in context.get('revoked_dependencies', ()):
-        return {'status': 'dependency_write_revoked'}
-    target = context['branch_targets'][app]
-    workspace = source_workspace(context, config_directory, app)
-    if not workspace:
-        return {'status': 'workspace_missing'}
-    resolved = inspect_repository(workspace, target, branch, None)
-    if resolved['status'] != 'resolved':
-        return resolved
-    ledger_directory = Path(database).resolve().parent
-    path = ledger_directory / 'worktrees' / branch.split('/')[-1] / app
-    if path.resolve() != path:
-        raise ValueError('Worktree destination must be within the ledger workspace and cannot contain directory redirects')
-    repository = Path(resolved['source_root'])
-    if path.is_relative_to(repository) or repository.is_relative_to(path):
-        raise ValueError('The worktree must be outside its source checkout')
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        git(repository, 'worktree', 'add', '-b', branch, '--', str(path), resolved['base_commit'],
-            timeout=min(50, max(1, deadline_budget)))
-    return inspect_repository(workspace, target, branch, str(path))

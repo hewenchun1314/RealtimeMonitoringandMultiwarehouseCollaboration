@@ -1,25 +1,26 @@
-"""Run the project's browser acceptance through a paired AgentLimb Chrome profile."""
+"""Start the candidate frontend and run the configured browser acceptance."""
 
 import argparse
 from contextlib import closing
+import hashlib
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path
 import re
-from socket import create_connection
+import socket
 import sqlite3
 import subprocess
 from time import monotonic, sleep
 from types import SimpleNamespace
 from urllib.parse import urlsplit
+from uuid import uuid4
 
-from workflow import CONFIG_PATH, DATABASE_PATH, PROJECT_ROOT
-
-
-def browser_config(config):
-    # Old work-item snapshots retain their paths and checks, but all use AgentLimb.
-    return config.get('agentlimb', config.get('playwright', {}))
+from portable_lock import file_lock
+from browser_profile import browser_config, browser_runner
+from runtime_paths import CONFIG_PATH, DATABASE_PATH, LOCAL_DIRECTORY, PROJECT_ROOT
+from service_runtime import command_args, resolve_command
+from merged_e2e_sources import RuntimeSourcesChanged, merged_workspace, prepare_committed_sources, verify_runtime_sources
 
 
 def local_origin(value):
@@ -41,7 +42,7 @@ def relative_url(value):
 def read_config(marker):
     if marker is None:
         return json.loads(CONFIG_PATH.read_text(encoding='utf-8-sig'))
-    with sqlite3.connect(DATABASE_PATH.as_uri() + '?mode=ro', uri=True) as conn:
+    with closing(sqlite3.connect(DATABASE_PATH.as_uri() + '?mode=ro', uri=True)) as conn:
         row = conn.execute('SELECT config_snapshot FROM work_items WHERE marker=?', (marker,)).fetchone()
     if not row or not row[0]:
         raise ValueError('The work item has no configuration snapshot')
@@ -68,20 +69,40 @@ def browser_options(config, args):
         raise ValueError('Preflight requires an explicit read assertion')
     workspace = (CONFIG_PATH.parent / config['workspaces'][e2e['workspace']]).resolve(strict=True)
     options = {
-        'workspace': str(workspace), 'browser': os.getenv('ZENTAO_AGENTLIMB_BROWSER') or settings.get('browser', 'ZenTao-E2E'),
-        'host': os.getenv('ZENTAO_AGENTLIMB_HOST') or str(Path.home() / '.agentlimb' / 'host' / 'mcp-server.mjs'),
+        'workspace': str(workspace),
         'baseUrl': local_origin(args.base_url or settings['preflight_origin']),
         'loginPath': relative_url(e2e['login']['path']), 'platformPath': relative_url(e2e['platform_entry_path']),
         'entryPath': relative_url(profile.get('entry_path') or settings['preflight_entry_path']),
         'workArea': profile.get('work_area') or e2e['default_work_area']['name'], 'checks': checks,
         'username': e2e['login'].get('username', ''),
     }
+    if e2e.get('work_area_path'):
+        options['workAreaPath'] = relative_url(e2e['work_area_path'])
+        options['loginFile'] = str(LOCAL_DIRECTORY / 'e2e-login.json')
+    if browser_runner(e2e) == 'playwright':
+        options.update(runner='playwright', channel=os.getenv('ZENTAO_PLAYWRIGHT_CHANNEL') or
+                       settings.get('channel') or ('chrome' if os.name == 'nt' else None),
+                       authState=str(LOCAL_DIRECTORY / 'e2e-browser-state.json'))
+        if args.startup_log:
+            options['trace'] = str(args.startup_log.resolve().with_name('browser-trace.zip'))
+    else:
+        options.update(browser=os.getenv('ZENTAO_AGENTLIMB_BROWSER') or settings.get('browser', 'ZenTao-E2E'),
+                       host=os.getenv('ZENTAO_AGENTLIMB_HOST') or str(Path.home() / '.agentlimb/host/mcp-server.mjs'))
     if args.scenario:
         scenario = args.scenario.resolve(strict=True)
-        if not (args.marker and args.base_url and args.startup_log and checks and scenario.is_relative_to(PROJECT_ROOT)):
-            raise ValueError('Acceptance requires a work item, candidate startup, a profile and a local scenario')
+        item_dir = DATABASE_PATH.parent / 'items' / (args.marker or '')
+        local_scenario = scenario.is_relative_to(PROJECT_ROOT) or (
+            re.fullmatch(r'HNF-[0-9a-f]{20}', args.marker or '') and scenario.is_relative_to(item_dir))
+        automatic = config.get('e2e_attestation') == 'launch' and e2e.get('after_integration') is True
+        if not (args.marker and args.base_url and args.startup_log and local_scenario and (checks or automatic)):
+            raise ValueError('Acceptance requires a work item, candidate startup and a local scenario')
         options['scenario'] = str(scenario)
-        options['resources'] = resource_profile(profile.get('candidate_resources'))
+        if automatic:
+            if not profile.get('entry_path'):
+                raise ValueError('Specify the entry page in the scenario')
+            options['automaticAttestation'] = True
+        else:
+            options['resources'] = resource_profile(profile.get('candidate_resources'))
     elif args.marker or args.base_url:
         raise ValueError('Candidate parameters require an acceptance scenario')
     return options
@@ -149,10 +170,25 @@ def acceptance_setup(config, options, args):
     if not route or not attempt or item['state'] != 'running' or effective_stage != 'frontend.e2e':
         raise ValueError('Only the current frontend E2E attempt can run formal acceptance')
     branches = stages['frontend.branch_check']['evidence']['repositories']
-    versions = stages['frontend.coding']['evidence']['versions']
-    if {row['app'] for row in options['resources']} != versions.keys():
+    if route.get('post_merge_e2e'):
+        if args.candidate_workspace or args.scenario.suffix.lower() != '.json':
+            raise ValueError('Post-merge acceptance requires a JSON scenario on the main workspace')
+        integration = stages.get('frontend.integration', {})
+        if integration.get('outcome') != 'success':
+            raise ValueError('Post-merge acceptance requires successful integration')
+        versions = integration['evidence']['merged_versions']
+        options.update(postMerge=True, startupWorkspace=options['workspace'],
+                       mergedCheckouts=merged_workspace(options, config, branches, versions))
+    else:
+        versions = stages['frontend.coding']['evidence']['versions']
+        options['startupWorkspace'] = candidate_workspace(options, config, branches, versions, args.candidate_workspace)
+    if options.get('automaticAttestation'):
+        if not options.get('postMerge'):
+            raise ValueError('Automatic version proof requires isolated merged sources')
+        applications = config['development']['frontend_bundle']['applications']
+        options['appPaths'] = {app: applications[app]['repository'] for app in versions}
+    elif {row['app'] for row in options['resources']} != versions.keys():
         raise ValueError('Candidate resources must identify every changed frontend application')
-    options['startupWorkspace'] = candidate_workspace(options, config, branches, versions, args.candidate_workspace)
     options['candidateVersions'] = versions
     options['candidateBranches'] = branches
     options['attemptId'] = attempt['attempt_id']
@@ -174,6 +210,8 @@ def acceptance_setup(config, options, args):
            for service, receipt in deployment.items()):
         raise ValueError('Deployment versions do not match the common handoff gateway')
     options['gatewayUrl'] = gateway
+    if options.get('postMerge'):
+        options['gatewayHash'] = hashlib.sha256(gateway.rstrip('/').encode()).hexdigest()
     return deployment
 
 
@@ -185,10 +223,27 @@ def verify_deployment(deployment):
 
 def port_open(host, port):
     try:
-        with create_connection((host, port), timeout=0.5):
+        with socket.create_connection((host, port), timeout=0.5):
             return True
     except OSError:
         return False
+
+
+def port_in_use(host, port):
+    if os.name != 'nt':
+        return port_open(host, port)
+    # Windows can briefly report a successful connection to a stopped listener.
+    # An exclusive bind checks whether the next server can actually claim the port.
+    for family, kind, protocol, _, address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        with socket.socket(family, kind, protocol) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                probe.bind(address)
+            except OSError as error:
+                if error.winerror in (10013, 10048):  # WSAEACCES, WSAEADDRINUSE
+                    return True
+                raise
+    return False
 
 
 def http_ready(url):
@@ -206,53 +261,135 @@ def http_ready(url):
         connection.close()
 
 
+def get_port(url):
+    return url.port or (443 if url.scheme == 'https' else 80)
+
+
 def prepare_frontend(config, options, startup_log):
     origin = urlsplit(options['baseUrl'])
-    entry_port = origin.port or (443 if origin.scheme == 'https' else 80)
-    gateway = options.get('gatewayUrl')
-    candidate = bool(options.get('startupWorkspace') or gateway)
-    if port_open(origin.hostname, entry_port):
-        return ({'mode': 'start-failed', 'reason': 'candidate-port-in-use'} if candidate else {'mode': 'reused'})
+    entry_port = get_port(origin)
+    formal = bool(options.get('startupWorkspace') or options.get('gatewayUrl'))
+    required = browser_config(config).get('preflight_startup_ports', [])
+    if options.get('automaticAttestation'):
+        required = []
+    elif options.get('resources'):
+        required = [get_port(urlsplit(row['url'])) for row in options['resources']]
+    if not isinstance(required, list) or any(type(p) is not int or not 1 <= p <= 65535 for p in required):
+        raise ValueError('Invalid frontend readiness ports')
+    ready_ports = sorted({entry_port, *required})
+    startup_ports = config.get('startup_ports', ready_ports)
+    services = options.get('startupServices')
+    if services:
+        startup_ports = sorted({port for _, _, port in services})
+        ready_ports = sorted({entry_port, *startup_ports})
+    if (not isinstance(startup_ports, list) or any(type(p) is not int or not 1 <= p <= 65535 for p in startup_ports)
+            or not set(ready_ports).issubset(startup_ports)):
+        raise ValueError('All frontend readiness ports must be in the configured startup ports')
+    ready_urls = [options['baseUrl'] + options['loginPath']]
+    if services:
+        paths = config.get('startup_readiness_paths', {})
+        host = f'[{origin.hostname}]' if ':' in origin.hostname else origin.hostname
+        for port in ready_ports:
+            if str(port) not in paths:
+                continue
+            path = paths[str(port)]
+            if not isinstance(path, str) or not path.startswith('/') or path.startswith('//'):
+                raise ValueError('Frontend readiness must use a local HTTP path')
+            ready_urls.append(f'{origin.scheme}://{host}:{port}{path}')
+    if not formal and port_in_use(origin.hostname, entry_port) and port_open(origin.hostname, entry_port):
+        return {'mode': 'reused'}
+    occupied = [port for port in sorted(set(startup_ports)) if port_in_use(origin.hostname, port)]
+    if occupied:
+        return {'mode': 'start-failed', 'reason': 'candidate-port-in-use', 'ports': occupied}
 
-    extra_ports = browser_config(config).get('preflight_startup_ports', [])
-    if options.get('resources'):
-        resource_origins = [urlsplit(row['url']) for row in options['resources']]
-        extra_ports = sorted({url.port or (443 if url.scheme == 'https' else 80) for url in resource_origins})
-    if not isinstance(extra_ports, list) or any(type(port) is not int or not 1 <= port <= 65535 for port in extra_ports):
-        raise ValueError('Preflight startup ports must be valid TCP port numbers')
-    command = config['start_command']
-    if not isinstance(command, str) or not command.strip():
-        raise ValueError('Preflight requires a frontend start command')
-    if candidate and any(port_open(origin.hostname, port) for port in set(extra_ports) - {entry_port}):
-        return {'mode': 'start-failed', 'reason': 'candidate-port-in-use'}
+    gateway = options.get('gatewayUrl')
+    argv = command_args(config['start_command'])
     if gateway:
         gateway = deployment_gateway(gateway)
-        # Keep the configured command. Only replace its declared gateway option.
-        flag = r'\s+--gateway(?:=|\s+)(?:"[^"]*"|\x27[^\x27]*\x27|[^\s"\x27]+)'
-        command = re.sub(flag + r'\s*$', '', command)
-        if re.search(r'(?<!\S)--gateway\b', command):
-            raise ValueError('Use a single terminal --gateway option in the frontend start command')
-        command = f"{command.rstrip()} --gateway='{gateway}'"
+        if argv[-1].startswith('--gateway='):
+            argv.pop()
+        elif len(argv) >= 2 and argv[-2] == '--gateway':
+            del argv[-2:]
+        if any(arg == '--gateway' or arg.startswith('--gateway=') for arg in argv):
+            raise ValueError('Use a single terminal --gateway option')
+        argv.append('--gateway=' + gateway)
+    if services:
+        configured_gateway = next((arg.split('=', 1)[1] for arg in argv if arg.startswith('--gateway=')), None)
+    workspace = options.get('startupWorkspace', options['workspace'])
+    environment = dict(os.environ)
+    environment['npm_config_cache'] = str(LOCAL_DIRECTORY / 'npm-cache')
+    source_workspace = None
+    if options.get('postMerge'):
+        if options.get('mergedCheckouts'):
+            try:
+                source_workspace = prepare_committed_sources(options, startup_log.resolve().parent)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                return {'mode': 'start-failed', 'reason': 'merged-source-preparation', 'detail': str(error)}
+            workspace = source_workspace
+        witness = Path(__file__).with_name('agentlimb_resource_witness.cjs').resolve()
+        environment['NODE_OPTIONS'] = f'{environment.get("NODE_OPTIONS", "")} --require="{witness.as_posix()}"'.strip()
+        witness_config = {'origin': options['baseUrl'], 'resources': options.get('resources', [])}
+        if options.get('automaticAttestation'):
+            roots = {}
+            for app, path in options['appPaths'].items():
+                actual = (Path(source_workspace) / path).resolve(strict=True)
+                if not actual.is_relative_to(Path(source_workspace)) or str(actual) in roots:
+                    raise ValueError('The candidate application needs a unique isolated source directory')
+                roots[str(actual)] = app
+            options['launchProof'] = {'token': uuid4().hex, 'apps': sorted(roots.values()),
+                                      'ports': sorted(set(startup_ports))}
+            witness_config['launch'] = {**options['launchProof'], 'roots': roots}
+        if gateway:
+            witness_config['gatewayHash'] = options['gatewayHash']
+        environment['ZENTAO_E2E_WITNESS'] = json.dumps(witness_config)
+
     with startup_log.open('wb') as output:
         try:
-            # The Windows stage runner owns the candidate process tree.
-            process = subprocess.Popen(['pwsh', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command],
-                                       cwd=options.get('startupWorkspace', options['workspace']), stdin=subprocess.DEVNULL,
-                                       stdout=output, stderr=subprocess.STDOUT)
+            if services:
+                if configured_gateway:
+                    environment.update(GATEWAY_URL=configured_gateway, npm_config_gateway=configured_gateway)
+                processes = []
+                for directory, script, _ in services:
+                    processes.append(launch_frontend(['npm', 'run', script], Path(workspace) / directory,
+                                                     output, {'env': environment}))
+            else:
+                processes = [launch_frontend(argv, workspace, output, {'env': environment})]
         except OSError:
             return {'mode': 'start-failed', 'reason': 'start-command-unavailable', 'log': str(startup_log)}
-    launched = {'pid': process.pid, 'log': str(startup_log)}
+    launched = {'pid': processes[0].pid, 'log': str(startup_log)}
+    if services:
+        launched['services'] = [directory for directory, _, _ in services]
+    if source_workspace:
+        launched['source_workspace'] = source_workspace
     if gateway:
         launched['gateway'] = gateway
-    ports = dict.fromkeys([entry_port, *extra_ports])
     deadline = monotonic() + 120
     while monotonic() < deadline:
-        if (exit_code := process.poll()) is not None:
-            return {'mode': 'start-failed', 'reason': 'start-command-exited', 'exit_code': exit_code, **launched}
-        if all(port_open(origin.hostname, port) for port in ports) and http_ready(options['baseUrl'] + options['loginPath']):
+        for process in processes:
+            if (exit_code := process.poll()) is not None:
+                return {'mode': 'start-failed', 'reason': 'start-command-exited', 'exit_code': exit_code, **launched}
+        if (all(port_open(origin.hostname, port) for port in ready_ports)
+                and all(http_ready(url) for url in ready_urls)):
             return {'mode': 'started', **launched}
         sleep(1)
     return {'mode': 'start-failed', 'reason': 'startup-timeout', **launched}
+
+
+def launch_frontend(argv, workspace, output, start_options):
+    return subprocess.Popen(resolve_command(argv), cwd=workspace, stdin=subprocess.DEVNULL, stdout=output,
+                            stderr=subprocess.STDOUT, **start_options)
+
+
+def browser_result(options, args):
+    script = 'playwright_e2e.cjs' if options.get('runner') == 'playwright' else 'agentlimb_e2e.cjs'
+    command = ['node', str(Path(__file__).with_name(script))]
+    try:
+        completed = subprocess.run(command, input=json.dumps(options).encode('utf-8'), capture_output=True,
+                                   timeout=None if args.scenario else 100, cwd=PROJECT_ROOT)
+        report = completed.stdout.splitlines()[-1:]
+        return json.loads(report[0]) if report else {'status': 'blocked', 'stage': 'browser-runner'}
+    except subprocess.TimeoutExpired:
+        return {'status': 'blocked', 'stage': 'browser-timeout'}
 
 
 def run_browser(config, options, args, *, deployment=None):
@@ -267,21 +404,21 @@ def run_browser(config, options, args, *, deployment=None):
         except (OSError, ValueError):
             return {'status': 'blocked', 'stage': 'backend-deployment', 'frontend': frontend,
                     'reason': 'backend-version-unverified'}
-    command = ['node', str(Path(__file__).with_suffix('.cjs'))]
-    try:
-        completed = subprocess.run(command, input=json.dumps(options).encode('utf-8'), capture_output=True,
-                                   timeout=None if args.scenario else 100, cwd=PROJECT_ROOT)
-        report = completed.stdout.splitlines()[-1:]
-        result = json.loads(report[0]) if report else {'status': 'blocked', 'stage': 'browser-runner'}
-    except subprocess.TimeoutExpired:
-        result = {'status': 'blocked', 'stage': 'browser-timeout'}
+    result = browser_result(options, args)
     if frontend is not None:
         result['frontend'] = frontend
     if options.get('candidateVersions') and result.get('status') in ('passed', 'failed'):
         from route_evidence import check_candidate
 
         versions = options['candidateVersions']
-        if any(check_candidate(options['candidateBranches'][app], sha) for app, sha in versions.items()):
+        try:
+            if options.get('postMerge'):
+                verify_runtime_sources(options, (frontend or {}).get('source_workspace'))
+            elif any(check_candidate(options['candidateBranches'][app], sha) for app, sha in versions.items()):
+                raise ValueError('Candidate changed during acceptance')
+        except RuntimeSourcesChanged:
+            return {'status': 'blocked', 'stage': 'candidate-version', 'reason': 'runtime-sources-changed'}
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return {'status': 'blocked', 'stage': 'candidate-version', 'reason': 'candidate-changed-during-acceptance'}
         result['versions'] = versions
     if deployment:
@@ -296,17 +433,8 @@ def run_browser(config, options, args, *, deployment=None):
 
 
 def run_serialized(config, options, args, deployment):
-    import msvcrt
-
-    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with (DATABASE_PATH.parent / 'agentlimb-e2e.lock').open('a+b') as lock:
-        if lock.tell() == 0:
-            lock.write(b'0')
-            lock.flush()
-        lock.seek(0)
-        try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
+    with file_lock(DATABASE_PATH.parent / 'agentlimb-e2e.lock') as acquired:
+        if not acquired:
             return {'status': 'blocked', 'stage': 'agentlimb-busy'}
         return run_browser(config, options, args, deployment=deployment)
 
@@ -320,21 +448,23 @@ def main():
     parser.add_argument('--startup-log', type=Path)
     parser.add_argument('--candidate-workspace', type=Path)
     args = parser.parse_args()
+    runner = 'agentlimb'
     try:
         config = read_config(args.marker)
+        runner = browser_runner(config['e2e'])
         options = browser_options(config, args)
         deployment = acceptance_setup(config, options, args) if args.scenario else {}
         if args.candidate_workspace and not args.scenario:
             raise ValueError('Candidate workspace requires formal acceptance')
-        if not Path(options['host']).is_file():
+        if runner == 'agentlimb' and not Path(options['host']).is_file():
             result = {'status': 'blocked', 'stage': 'agentlimb-host', 'reason': 'host-not-installed'}
         else:
             result = run_serialized(config, options, args, deployment)
         if args.scenario:
             result.update(marker=args.marker, attempt_id=options['attemptId'])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
         result = {'status': 'blocked', 'stage': 'runner-configuration'}
-    print(json.dumps({'runner': 'agentlimb', **result}, ensure_ascii=False))
+    print(json.dumps({'runner': runner, **result}, ensure_ascii=False))
     return int(result.get('status') != 'passed')
 
 

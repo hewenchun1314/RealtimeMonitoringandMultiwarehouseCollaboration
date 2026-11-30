@@ -1,0 +1,12 @@
+group	tool	command
+core	Git	git
+core	Codex CLI	codex
+frontend	Node.js	node
+frontend	npm	npm
+backend	Java	java
+backend	JDK compiler	javac
+backend	Maven	mvn
+backend	.NET CLI	dotnet
+backend	uv	uv
+release	Docker CLI	docker
+release	kubectl	kubectl

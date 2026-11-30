@@ -1,4 +1,5 @@
 /aggregation-platform-4/
+/srv-workspace/
 /req-demo/
 /customized-release/
 .local/
@@ -13,3 +14,4 @@ __pycache__/
 *.pem
 *.key
 .DS_Store
+/setup-report.txt

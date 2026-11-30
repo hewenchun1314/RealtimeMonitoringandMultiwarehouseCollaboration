@@ -4,13 +4,15 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from branch_check import git, planned_applications
+from browser_profile import browser_runner
 from deploy_state import (COMMIT, DEPLOY_STAGE, DIGEST, FRONTEND_DEPLOY_STAGE, FRONTEND_PROFILE, GIT_PUSH_STAGES, TAG,
                           configured_targets, deployed_receipt_matches, frontend_release_config,
-                          mcp_rollout_matches, release_verification)
+                          rollout_matches, release_verification)
 from route_execution import (blocked_tasks, contract_revision_pending, get_split, handoff_tasks,
-                             read_history, snapshot, stage_evidence)
+                             read_history, repository_plan, snapshot, stage_evidence)
 from task_evidence import verified_task_merge
 
 
@@ -24,12 +26,22 @@ def commit_map(value):
         for key, sha in value.items())
 
 
+def frontend_evidence_root(store, config_directory, marker):
+    if store is not None:
+        filename = store.conn.execute('PRAGMA database_list').fetchone()[2]
+        if filename:
+            return Path(filename).resolve().parent / 'items' / marker
+    return (config_directory.parent / '.local' / 'zentao-delivery-v2' / 'items' / marker).resolve()
+
+
 def agentlimb_receipt_error(store, item, attempt_id, evidence, expected, config_directory):
-    path = evidence.get('agentlimb_receipt') if isinstance(evidence, dict) else None
+    runner = browser_runner(snapshot(item).get('e2e', {})) if 'config_snapshot' in item.keys() else 'agentlimb'
+    key = 'browser_receipt' if runner == 'playwright' else 'agentlimb_receipt'
+    path = evidence.get(key) if isinstance(evidence, dict) else None
     if not nonblank(path) or not config_directory:
-        return 'Provide the AgentLimb runner JSON receipt for this attempt'
+        return 'Provide the browser JSON receipt for this attempt'
     project = config_directory.parent
-    root = (project / '.local' / 'zentao-delivery' / 'items' / item['marker']).resolve()
+    root = frontend_evidence_root(store, config_directory, item['marker'])
     try:
         receipt_path = (project / path).resolve(strict=True)
         if not receipt_path.is_relative_to(root):
@@ -37,18 +49,96 @@ def agentlimb_receipt_error(store, item, attempt_id, evidence, expected, config_
         receipt = json.loads(receipt_path.read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):
         return 'AgentLimb receipt could not be read'
-    versions = (stage_evidence(store, item, 'frontend.coding') or {}).get('versions')
-    if (not isinstance(receipt, dict) or receipt.get('runner') != 'agentlimb' or receipt.get('marker') != item['marker']
+    route = get_split(store, item)
+    versions = frontend_acceptance_versions(store, item, route)
+    if (route or {}).get('post_merge_e2e'):
+        expected_path = root / 'frontend' / f'e2e-{attempt_id}' / (runner + '.json')
+        host = receipt.get('host_run', {}) if isinstance(receipt, dict) else {}
+        stop = host.get('stop_evidence', {}) if isinstance(host, dict) else {}
+        if (receipt_path != expected_path or not isinstance(host, dict) or host.get('stop_confirmed') is not True
+                or not isinstance(stop, dict) or type(stop.get('owned_processes_active_after_stop')) is not int
+                or stop['owned_processes_active_after_stop'] != 0):
+            return 'Provide the verified host receipt with tested process cleanup for this E2E attempt'
+    if (not isinstance(receipt, dict) or receipt.get('runner') != runner or receipt.get('marker') != item['marker']
             or receipt.get('attempt_id') != attempt_id or receipt.get('status') != expected
             or receipt.get('stage') != 'acceptance' or not commit_map(versions) or receipt.get('versions') != versions):
         return 'AgentLimb receipt must match the active attempt, candidate versions and result'
     resources = receipt.get('candidate_resources')
-    if (not receipt.get('checks') or not isinstance(resources, list) or not resources
+    post_merge = (route or {}).get('post_merge_e2e')
+    automatic = (post_merge and 'config_snapshot' in item.keys()
+                 and snapshot(item).get('e2e_attestation') == 'launch')
+    if (not (automatic or receipt.get('checks')) or not isinstance(resources, list) or not resources
             or any(not isinstance(row, dict) or not nonblank(row.get('app')) for row in resources)
             or {row['app'] for row in resources} != versions.keys()):
         return 'AgentLimb receipt must include checks and observed resources for every candidate application'
+    if automatic:
+        if (receipt.get('version_attestation') != 'launch' or len(resources) != len(versions)
+                or not all(loopback_resource(row.get('url')) for row in resources)):
+            return 'Host E2E must attest a loaded resource for each application from its own launch'
+    elif post_merge and any(
+        not nonblank(row.get('url')) or not isinstance(row.get('sha256'), str)
+        or not re.fullmatch(r'[0-9a-f]{64}', row['sha256']) for row in resources
+    ):
+        return 'Host E2E must attest resource addresses and SHA-256 digests observed by the browser'
+    if (route or {}).get('post_merge_e2e'):
+        cases = receipt.get('scenario_cases')
+        if (not isinstance(cases, list) or not cases or any(
+                not isinstance(case, dict) or not nonblank(case.get('name'))
+                or case.get('status') not in ('passed', 'failed', 'blocked') for case in cases
+        ) or len({case['name'] for case in cases}) != len(cases)):
+            return 'Host E2E must record all declared business scenario outcomes'
+        states = {case['status'] for case in cases}
+        if (expected == 'passed' and states != {'passed'}) or (expected == 'failed' and 'failed' not in states):
+            return 'The formal E2E result must agree with recorded business case outcomes'
     if expected == 'failed' and receipt.get('repair_required') is not True:
         return 'Only a confirmed AgentLimb business assertion failure can trigger code repair'
+
+
+def loopback_resource(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme in ('http', 'https') and url.hostname in ('localhost', '127.0.0.1', '::1')
+                and url.username is None and url.password is None and bool(url.path) and not url.fragment)
+    except ValueError:
+        return False
+
+
+def host_e2e_blocker_error(item, attempt_id, evidence, config_directory, outcome, *, store=None):
+    """Keep an active host attempt separate from a terminal environment blocker."""
+    if config_directory is None:
+        return 'A formal E2E attempt needs its project evidence directory'
+    folder = frontend_evidence_root(store, config_directory, item['marker']) / 'frontend'
+    folder = folder / f'e2e-{attempt_id}'
+    request = folder / 'host-request.json'
+    runner = browser_runner(snapshot(item).get('e2e', {})) if 'config_snapshot' in item.keys() else 'agentlimb'
+    receipt_path = folder / (runner + '.json')
+    try:
+        if not request.is_file() and not (folder / 'host-run').exists() and not receipt_path.is_file():
+            if outcome in ('skipped', 'timed_out'):
+                return None
+            blocker = evidence.get('e2e_blocker', {}) if isinstance(evidence, dict) else {}
+            if (isinstance(blocker, dict) and nonblank(blocker.get('stage')) and nonblank(blocker.get('reason'))
+                    and blocker.get('cases') == 'not-run'):
+                return None
+            return 'Record the E2E blocker, reason and cases not run, or provide the completed host receipt'
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8-sig'))
+        if (not isinstance(receipt, dict) or receipt.get('attempt_id') != attempt_id
+                or receipt.get('marker') != item['marker'] or receipt.get('runner') != runner):
+            return 'The active host E2E request requires its matching host receipt'
+        if (folder / 'host-run' / attempt_id / 'e2e-host').exists():
+            host = receipt.get('host_run')
+            if (not isinstance(host, dict) or host.get('stop_confirmed') is not True
+                    or (host.get('stop_evidence') or {}).get('owned_processes_active_after_stop') != 0):
+                return 'Finish the host E2E and confirm that its processes stopped'
+        if receipt.get('status') == 'blocked':
+            return None
+        if receipt.get('status') == 'failed':
+            return 'Record the confirmed business assertion with repair_required and the formal E2E receipt'
+        return 'The recorded E2E outcome must match the completed host receipt'
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 'Wait for the host E2E result and process cleanup before finishing the attempt'
 
 
 def check_candidate(proof, candidate):
@@ -83,6 +173,29 @@ def check_merge(proof, candidate, merged, reverified):
             return 'Record merged_verification for a merge that changed the tested tree'
 
 
+def host_merge_receipt_error(store, item, side, versions, merged):
+    # Historical integrations can predate host operations. Where a host request
+    # exists in this attempt its per-repository terminal outcome is authoritative.
+    outstanding = set(merged)
+    rows = store.conn.execute("""SELECT g.request, g.result FROM development_git_operations g
+        JOIN attempts a ON a.attempt_id=g.attempt_id WHERE g.item_seq=? AND g.kind='integrate'
+        AND a.run_round=? AND a.ended_at IS NULL ORDER BY g.created_at DESC,g.rowid DESC""",
+                              (item['seq'], item['run_round']))
+    for row in rows:
+        context = json.loads(row['request'])['context']
+        if context['side'] != side:
+            continue
+        actual = json.loads(row['result'])['repositories'] if row['result'] else {}
+        for key in outstanding.intersection(context['repositories']):
+            repo = actual.get(key, {})
+            if (context['repositories'][key]['candidate'] != versions[key] or repo.get('status') != 'verified'
+                    or repo.get('merged') != merged[key]):
+                return f'{key}: a verified host integration receipt is required for this revision'
+            outstanding.remove(key)
+        if not outstanding:
+            break
+
+
 def validate_partial_merge(store, item, stage, evidence):
     """Verify successful repositories in a failed or interrupted normal/repair merge."""
     if not stage.endswith('.integration') or not isinstance(evidence, dict) or 'merged_versions' not in evidence:
@@ -97,6 +210,8 @@ def validate_partial_merge(store, item, stage, evidence):
     if (not commit_map(merged) or not commit_map(versions) or not merged.keys() <= versions.keys()
             or not merged.keys() <= targets.keys() or any(candidates.get(k) != sha for k, sha in versions.items())):
         return 'Partial merge receipts must identify registered repositories and their recorded candidates'
+    if reason := host_merge_receipt_error(store, item, side, versions, merged):
+        return reason
     try:
         for key, sha in merged.items():
             reason = check_merged_commit(targets[key], versions[key], sha)
@@ -117,10 +232,19 @@ def repository_evidence(store, item, side, stage, evidence):
         candidate = stage_evidence(store, item, side + '.coding') or {}
         if versions != candidate.get('versions') or not commit_map(merged) or merged.keys() != targets.keys():
             return 'Merge evidence must cover the recorded candidates and every target repository'
+        if reason := host_merge_receipt_error(store, item, side, versions, merged):
+            return reason
+    route = get_split(store, item)
+    post_merge = side == 'frontend' and (route or {}).get('post_merge_e2e')
+    defer_page_checks = post_merge and 'frontend.e2e' in route['stages']
+    effective = (stage_evidence(store, item, 'frontend.integration') or {}) if post_merge else {}
     try:
         for key, proof in targets.items():
             if stage == 'integration':
-                reason = check_merge(proof, versions[key], merged[key], nonblank(evidence.get('merged_verification')))
+                reverified = defer_page_checks or nonblank(evidence.get('merged_verification'))
+                reason = check_merge(proof, versions[key], merged[key], reverified)
+            elif post_merge and (stage == 'e2e' or effective.get('main_workspace_repair')):
+                reason = check_merged_commit(proof, versions[key], versions[key])
             else:
                 reason = check_candidate(proof, versions[key])
             if reason:
@@ -129,32 +253,55 @@ def repository_evidence(store, item, side, stage, evidence):
         return f'Git evidence could not be verified: {error}'
 
 
-def git_push_requirements(store, item, stage):
-    from task_sync import enabled as task_sync_enabled
+def frontend_acceptance_versions(store, item, route):
+    if (route or {}).get('post_merge_e2e'):
+        return (stage_evidence(store, item, 'frontend.integration') or {}).get('merged_versions')
+    return (stage_evidence(store, item, 'frontend.coding') or {}).get('versions')
 
+
+def frontend_acceptance_terminal(route, stages, merged):
+    if 'frontend.e2e' not in route['stages']:
+        return True
+    e2e = stages.get('frontend.e2e', {})
+    return e2e.get('terminal_step') is True and e2e.get('release_versions') == merged
+
+
+def git_push_requirements(store, item, stage):
     route, history = read_history(store, item)
     side = stage.split('.')[0]
     if not route or stage not in route['stages']:
         return {}, {}, {}, '工单未启用该端 Git 推送'
     if contract_revision_pending(history):
         return {}, {}, {}, '接口契约变更，等待重新拆分后核验 Git 推送'
-    for step in ('plan', 'branch_check', 'coding', 'unit_test', 'code_review'):
+    required = ('branch_check', 'coding', 'unit_test', 'code_review')
+    if side + '.plan' in route['stages']:
+        required = ('plan', *required)
+    for step in required:
         name = side + '.' + step
         if history.get(name, {}).get('outcome') != 'success':
             return {}, {}, {}, f'Git 推送缺少成功的 {name} 回执'
-    plan = history[side + '.plan']['evidence']
+    plan = repository_plan(store, item, side, history=(route, history))
     planned = planned_applications(plan, side)
     integration = history.get(side + '.integration', {})
     merged = (integration.get('evidence') or {}).get('merged_versions')
     branches = history[side + '.branch_check']['evidence'].get('repositories', {})
     if not planned or not commit_map(merged) or not merged.keys() <= set(planned) or branches.keys() != set(planned):
-        return {}, {}, {}, 'Git 推送需要一致的计划、分支核验及合回 SHA'
+        return {}, {}, {}, 'Git 推送需要一致的目标仓库、分支核验及合回 SHA'
+    if side == 'frontend' and route.get('post_merge_e2e'):
+        if integration.get('outcome') != 'success' or merged.keys() != set(planned):
+            return {}, {}, {}, '前端推送需要全部计划应用的成功合回回执'
+        if not frontend_acceptance_terminal(route, history, merged):
+            return {}, {}, {}, '前端 E2E、返工和复测须结束，且回执须对应最终合回版本'
+        unaffected = {name: entry for name, entry in history.items() if name not in ('frontend.e2e', stage)}
+        blockers = blocked_tasks(route, unaffected)
+        mapping = plan.get('task_repositories', {})
+        held = {key: '同一仓库仍有合回或交付前置任务受阻' for task in blockers
+                for key in mapping.get(task, [])}
+        return {key: sha for key, sha in merged.items() if key not in held}, branches, held, None
     acceptance_stage = 'backend.acceptance' if side == 'backend' else 'frontend.e2e'
     skip_e2e = acceptance_stage not in route['stages']
     acceptance = history.get(acceptance_stage, {})
     full = (skip_e2e or acceptance.get('outcome') == 'success') and integration.get('outcome') == 'success'
-    if not full and not task_sync_enabled(item):
-        return {}, {}, {}, 'Git 部分交付需要已核验的逐任务验收及合回证据'
     if not full and ((not skip_e2e and not (acceptance.get('terminal_step') or acceptance.get('outcome') == 'success'))
                      or not (integration.get('terminal_step') or integration.get('outcome') == 'success')):
         return {}, {}, {}, 'Git 推送缺少已结束的验收或合回回执'
@@ -209,16 +356,16 @@ def pushed_backend_versions(route, stages, versions):
 
 
 def deployment_requirements(store, item):
-    plan = stage_evidence(store, item, 'backend.plan')
+    route, history = read_history(store, item)
+    plan = repository_plan(store, item, 'backend', history=(route, history))
     services = planned_applications(plan, 'backend')
     if not services:
-        return {}, [], {}, '缺少经过确认的后端服务计划'
+        return {}, [], {}, '缺少经过确认的后端服务清单'
     targets = configured_targets(snapshot(item))
     selected = {key: targets[key] for key in services if key in targets}
     skipped = [key for key in services if key not in targets]
     if not selected:
         return selected, skipped, {}, None
-    route, history = read_history(store, item)
     if 'backend.push' in route.get('stages', ()):
         integration = history.get('backend.integration', {})
         merged = (integration.get('evidence') or {}).get('merged_versions') or {}
@@ -254,7 +401,9 @@ def handoff_error(store, item, evidence):
     blockers = route.get('handoff_blockers', route['blockers'])
     if blockers:
         return 'Backend handoff is blocked: ' + ', '.join(blockers)
-    prerequisites = ('design', 'plan', 'branch_check', 'coding', 'unit_test', 'code_review')
+    prerequisites = ('branch_check', 'coding', 'unit_test', 'code_review')
+    if 'intake_repository_plan' not in route:
+        prerequisites = ('design', 'plan', *prerequisites)
     git_delivery = 'backend.push' in route.get('stages', ())
     if not git_delivery:
         prerequisites += ('acceptance', 'integration')
@@ -338,7 +487,6 @@ def validate_success(store, item, stage, evidence, *, task_blockers=None):
                 or not isinstance(image, str) or not TAG.fullmatch(image)
                 or image.rsplit(':', 1)[0] != repository
                 or not image.endswith('-' + FRONTEND_PROFILE)
-                or evidence.get('stopped_ports') != settings.get('local_ports')
                 or evidence.get('status') != 'published'
                 or not all(isinstance(digest, str) and DIGEST.fullmatch(digest) for digest in digests)):
             return '前端镜像发布需要逐仓版本、停服及 Harbor 摘要回执'
@@ -349,7 +497,7 @@ def validate_success(store, item, stage, evidence, *, task_blockers=None):
             if (not isinstance(base, str) or not base.startswith(repository + '@')
                     or not DIGEST.fullmatch(base.split('@', 1)[1])
                     or not isinstance(rollout, dict) or rollout.get('target') != target
-                    or not mcp_rollout_matches(rollout.get('pod_verification'), repository + '@' + digests[0])):
+                    or not rollout_matches(target, rollout.get('pod_verification'), repository + '@' + digests[0])):
                 return '前端镜像发布需要当前基线及 Rancher 新 Pod 核验'
         elif base != settings.get('base_image'):
             return '前端镜像发布需要匹配的底包摘要'
@@ -359,7 +507,9 @@ def validate_success(store, item, stage, evidence, *, task_blockers=None):
         return repository_evidence(store, item, side, name, evidence)
     if name in ('unit_test', 'code_review', 'acceptance', 'e2e'):
         candidate = stage_evidence(store, item, side + '.coding') or {}
-        if not commit_map(evidence.get('versions')) or evidence['versions'] != candidate.get('versions'):
+        expected_versions = (frontend_acceptance_versions(store, item, get_split(store, item))
+                             if name == 'e2e' else candidate.get('versions'))
+        if not commit_map(evidence.get('versions')) or evidence['versions'] != expected_versions:
             return 'Verify the exact set of current candidate versions'
         if not nonblank(evidence.get('verification')):
             return 'Provide the command, observed result or verification evidence reference'
