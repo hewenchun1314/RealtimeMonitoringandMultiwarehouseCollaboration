@@ -1,0 +1,3 @@
+interface:
+  display_name: "需求编写与澄清"
+  short_description: "按intent与AC规范编写需求，保存问题、决定、确认依据和版本记录"
