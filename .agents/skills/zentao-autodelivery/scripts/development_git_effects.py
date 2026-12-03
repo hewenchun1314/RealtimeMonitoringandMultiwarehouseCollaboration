@@ -14,6 +14,7 @@ import subprocess
 
 from branch_check import inspect_repository, is_repo_root, source_refs
 from development_git import overlapping_paths, relative_files
+from ledger import item_directory
 from stage_runner import write_json
 
 DIAGNOSTICS = ContextVar('host_git_diagnostics', default=None)
@@ -569,7 +570,7 @@ def integrate(proof, context, operation, key, journal, database, payload):
             registered = old['repositories'].get(key, {})
             if (old['marker'] == context['marker'] and registered.get('source_root') == str(source)
                     and registered.get('target_branch') == proof['target_branch']):
-                previous = database.parent / 'items' / context['marker'] / 'development-git' / op / 'host-git' / 'effects' / key
+                previous = item_directory(database, context['marker']) / 'development-git' / op / 'host-git' / 'effects' / key
                 effect_path = previous / 'integration.json'
                 if effect_path.exists():
                     recorded = json.loads(effect_path.read_text())

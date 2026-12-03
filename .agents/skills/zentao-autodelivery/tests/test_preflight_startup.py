@@ -294,6 +294,36 @@ class PreflightStartupTests(unittest.TestCase):
         self.assertEqual([method[0] for method in ordered.mock_calls], ['start', 'verify'])
         browser.assert_not_called()
 
+    def test_project_live_probe_rechecks_target_authority(self):
+        from deploy_state import release_verification
+
+        target = {'gateway_url': 'http://deployment.example.test:31111/', 'platform': 'linux/amd64',
+                  'project_release': {'id': 'preview/smart-geo', 'options': {'channel': 'test'}}}
+        config = {'development': {'backend_bundle': {'services': {'smart-geo': {'deployment': {
+            'enabled': True, 'target': 'test', 'targets': {'test': target}}}}}}}
+        receipt = {'sha': 'a' * 40, 'target': target, 'image': 'registry.example.test/team/backend:zt-image',
+                   'digest': 'sha256:' + 'b' * 64, 'config_digest': 'sha256:' + 'c' * 64,
+                   'publication': {'platform_digest': 'sha256:' + 'd' * 64}}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config_path = root / 'config.json'
+            config_path.write_text(json.dumps(config), encoding='utf-8')
+            with (patch.object(e2e, 'CONFIG_PATH', config_path),
+                  patch('project_delivery.resolve_entry', return_value={'kind': 'backend_deploy'}) as resolve,
+                  patch('project_publication.verify_project_live') as probe):
+                result = e2e.verify_deployment({'smart-geo': receipt}, config=config, evidence_directory=root)
+                self.assertEqual(result, {'smart-geo': release_verification(receipt)})
+                resolve.assert_called_once()
+                probe.assert_called_once()
+                self.assertEqual(probe.call_args.args[2], 'registry.example.test/team/backend@' + receipt['digest'])
+                self.assertEqual(probe.call_args.kwargs['platform_digest'], receipt['publication']['platform_digest'])
+                live = json.loads(config_path.read_text(encoding='utf-8'))
+                live['development']['backend_bundle']['services']['smart-geo']['deployment']['enabled'] = False
+                config_path.write_text(json.dumps(live), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'authorization'):
+                    e2e.verify_deployment({'smart-geo': receipt}, config=config, evidence_directory=root)
+                probe.assert_called_once()
+
     def test_version_drift_after_agentlimb_invalidates_acceptance(self):
         options = e2e.browser_options(self.config, self.args)
         args = argparse.Namespace(startup_log=Path('frontend.log'), scenario=Path('scenario.cjs'))

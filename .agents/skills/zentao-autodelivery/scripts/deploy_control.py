@@ -11,7 +11,8 @@ from deploy_state import (COMMIT, DEPLOY_STAGE, FRONTEND_DEPLOY_STAGE, GIT_PUSH_
                           project_services, release_locks, target_key)
 from execution import active_attempt, attempt_finish, attempt_seed, attempt_start, execution_matches, repair_advance
 from frontend_delivery import acquire_slot, delivery_stage
-from ledger import Ledger, item_identity, message, transaction, validate_config
+from ledger import Ledger, item_directory, item_identity, message, transaction, validate_config
+from project_delivery import uses_project_publication
 from route_evidence import (deployment_requirements, frontend_acceptance_terminal, git_push_evidence_error,
                             git_push_requirements, push_covers)
 from route_execution import contract_revision_pending, get_split, is_routed, read_history, repository_plan, snapshot
@@ -43,8 +44,12 @@ def acquire_locks(store, item, scope, resources):
 
 
 def release_requests(store, item, directory):
+    from project_delivery import resolve_entry, uses_project_delivery
+
     selected, skipped, versions, blocked = deployment_requirements(store, item)
     config = snapshot(item)
+    project = uses_project_delivery(config)
+    publication = uses_project_publication(config)
     current = project_services(store.config)
     if blocked or not selected:
         return {}, skipped, None, blocked
@@ -56,11 +61,15 @@ def release_requests(store, item, directory):
         service = project_services(config)[key]
         live = current.get(key, {})
         release, current_release = service['deployment'], live.get('deployment', {})
+        live_target = current_release.get('targets', {}).get(release['target'])
+        if isinstance(live_target, dict) and not publication:
+            live_target = {key: value for key, value in live_target.items() if key != 'project_release'}
         if (not current_release.get('enabled')
-                or target != current_release.get('targets', {}).get(release['target'])
+                or target != live_target
                 or release.get('build_dependencies', {}) != current_release.get('build_dependencies', {})
-                or backend_packaging(key, service) != backend_packaging(key, live)
-                or any(service[field] != live.get(field) for field in ('repository', 'branch', 'build_command'))):
+                or not project and (backend_packaging(key, service) != backend_packaging(key, live)
+                                    or service['build_command'] != live.get('build_command'))
+                or any(service[field] != live.get(field) for field in ('repository', 'branch'))):
             return {}, skipped, None, f'{key} 的部署目标或构建授权已变更'
         repository = (backend_root / service['repository']).resolve()
         if not repository.is_relative_to(backend_root):
@@ -68,10 +77,19 @@ def release_requests(store, item, directory):
         requests[key] = {'service': key, 'sha': versions[key], 'service_config': service, 'target': target,
                          'repository': str(repository), 'backend_root': str(backend_root),
                          'build_dependencies': release.get('build_dependencies', {})}
-    gateways = {target['gateway_url'].rstrip('/') for target in selected.values()}
-    if len(gateways) != 1 and get_split(store, item)['scope'] == 'fullstack':
+        if project:
+            try:
+                entry = resolve_entry(config, store.config, directory, 'backend_image', keys=(key,))
+                if publication:
+                    requests[key].update(project_release_entries(config, store.config, directory, 'backend',
+                                                                 (key,), target['project_release']))
+            except (OSError, ValueError) as error:
+                return {}, skipped, None, f'{key} 的后端镜像入口受阻：{error}'
+            requests[key].update(project_entry=entry, marker=item['marker'])
+    gateways = {target.get('gateway_url', '').rstrip('/') for target in selected.values()}
+    if (len(gateways) != 1 or '' in gateways) and get_split(store, item)['scope'] == 'fullstack':
         return {}, skipped, None, '前后端工单的部署服务必须使用同一验收网关'
-    gateway = next(iter(gateways)) + '/' if len(gateways) == 1 else None
+    gateway = next(iter(gateways)) + '/' if len(gateways) == 1 and '' not in gateways else None
     return requests, skipped, gateway, None
 
 
@@ -84,17 +102,33 @@ def trial_fields(item, trial):
             'deadline_at': trial['deadline_at'], 'run_round': item['run_round']}
 
 
+def project_release_entries(config, current, directory, side, keys, target):
+    from project_delivery import resolve_entry
+
+    request = {'project_push_entry': resolve_entry(config, current, directory, side + '_image_push', keys=keys),
+               'project_target': target}
+    if target is not None:
+        request['project_deploy_entry'] = resolve_entry(config, current, directory, side + '_deploy', keys=keys)
+    return request
+
+
 def frontend_request(store, item, directory):
+    from project_delivery import resolve_entry, uses_project_delivery
+
     config = snapshot(item)
+    project = uses_project_delivery(config)
+    publication = uses_project_publication(config)
     settings = frontend_release_config(config)
     live = frontend_release_config(store.config)
     approved = {**settings}
     if live.get('image_mode') == 'reuse':
         approved['image_mode'] = 'reuse'
     source = (directory / config['workspaces']['frontend']).resolve()
-    tooling = frontend_toolchain(settings)
-    if (not settings.get('enabled') or {**approved, 'toolchain': tooling}
-            != {**live, 'toolchain': frontend_toolchain(live)}
+    target_setting = 'project_release' if publication else 'rancher'
+    compared = ('enabled', 'image_repository', 'platform', target_setting, 'base_image', 'base_image_source', 'image_mode')
+    settings_match = (all(approved.get(key) == live.get(key) for key in compared) if project else
+                      legacy_frontend_settings(approved) == legacy_frontend_settings(live))
+    if (not settings.get('enabled') or not settings_match
             or source != (directory / store.config.get('workspaces', {}).get('frontend', '.')).resolve()):
         raise ValueError('前端镜像发布或前端工作区授权已变更')
     route, steps = read_history(store, item)
@@ -131,9 +165,22 @@ def frontend_request(store, item, directory):
                              'sha': versions[key]}
     if len({app['repository'] for app in applications.values()}) != len(applications):
         raise ValueError('前端发布应用必须映射到不同仓库')
-    return {'marker': item['marker'], 'settings': approved, 'applications': applications,
-            'git_push_verified': 'frontend.push' in route['stages'],
-            'release_dir': str((directory / tooling['directory']).resolve())}
+    request = {'marker': item['marker'], 'settings': approved, 'applications': applications,
+               'git_push_verified': 'frontend.push' in route['stages']}
+    if project:
+        request['project_entry'] = resolve_entry(config, store.config, directory, 'frontend_image',
+                                                 keys=tuple(applications))
+        if publication:
+            request.update(project_release_entries(config, store.config, directory, 'frontend', tuple(applications),
+                                                   approved.get('project_release')))
+    else:
+        request['release_dir'] = str((directory / frontend_toolchain(settings)['directory']).resolve())
+    return request
+
+
+def legacy_frontend_settings(settings):
+    return {**{key: entry for key, entry in settings.items() if key not in ('base_image_source', 'project_release')},
+            'toolchain': frontend_toolchain(settings)}
 
 
 def push_location(config, directory, side, key):
@@ -191,12 +238,14 @@ def claim_frontend(store, item, directory):
     request, blocked = None, None
     try:
         request = frontend_request(store, item, directory)
-    except (ValueError, TypeError, KeyError) as error:
+    except (OSError, ValueError, TypeError, KeyError) as error:
         blocked = str(error)
     if request:
         settings = request['settings']
         resources = ['frontend-image/' + settings['image_repository']]
-        if target := settings.get('rancher'):
+        if target := request.get('project_target'):
+            resources.append(target['id'])
+        elif 'project_push_entry' not in request and (target := settings.get('rancher')):
             resources.append(target_key(target))
         if not acquire_locks(store, item, 'target', resources):
             return message('deployment_busy', reason='同一前端镜像仓库或工作负载已有工单在发布')
@@ -237,6 +286,20 @@ def claim_deployment(store, item, directory, stage):
 
 
 def lock_image_tags(store, item, directory, fields):
+    if item['stage'] == FRONTEND_DEPLOY_STAGE:
+        from frontend_release import tag_for, with_project_base
+
+        try:
+            request = frontend_request(store, item, directory)
+            if 'project_entry' not in request:
+                raise ValueError('Project image tag reservation requires a project entry')
+            image = tag_for(with_project_base(request, fields.get('base_image')))
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            return message('deployment_revoked', reason=str(error))
+        if fields.get('tags') != [image]:
+            raise ValueError('Image tag lock must match the pinned frontend build inputs')
+        status = 'deployment_tags_locked' if acquire_locks(store, item, 'tag', [image]) else 'deployment_busy'
+        return message(status)
     requests, _, _, blocked = release_requests(store, item, directory)
     if blocked:
         return message('deployment_revoked', reason=blocked)
@@ -246,6 +309,11 @@ def lock_image_tags(store, item, directory, fields):
                 f'{request["target"]["registry"]}/{request["target"]["image_repository"]}'
                 for request in requests.values()}):
         raise ValueError('Image tag locks must match the release targets')
+    if any('project_entry' in request for request in requests.values()):
+        from backend_deploy import image_tag
+
+        if set(tags) != {image_tag(request) for request in requests.values()}:
+            raise ValueError('Image tag locks must match the pinned project build inputs')
     status = 'deployment_tags_locked' if acquire_locks(store, item, 'tag', sorted(set(tags))) else 'deployment_busy'
     return message(status)
 
@@ -274,12 +342,20 @@ def finish_deployment(store, item, trial, directory, fields):
     if item['stage'] == FRONTEND_DEPLOY_STAGE:
         if data.get('outcome') == 'success':
             try:
-                frontend_request(store, item, directory)
-            except (ValueError, TypeError, KeyError) as error:
+                request = frontend_request(store, item, directory)
+                if 'project_entry' in request:
+                    from frontend_release import tag_for, with_project_base
+
+                    if (not isinstance(evidence, dict) or not image_lock_held(
+                            store, item, tag_for(with_project_base(request, evidence.get('base_image'))),
+                            evidence.get('image'))):
+                        return message('evidence_required', reason='前端镜像回执须对应本单锁定的镜像标签')
+            except (OSError, ValueError, TypeError, KeyError) as error:
                 data.update(outcome='failed', summary=str(error), retryable=False)
         data['completion'] = '待验证'
         result = attempt_finish(store, item, data, config_directory=directory, deployment_worker=True)
         if result['status'] == 'attempt_finished':
+            release_locks(store, item, tags_only=True)
             store.conn.execute('DELETE FROM deployment_claims WHERE attempt_id=?', (trial['attempt_id'],))
         return result
     if not isinstance(evidence, dict) or not isinstance(evidence.get('services'), dict):
@@ -292,7 +368,7 @@ def finish_deployment(store, item, trial, directory, fields):
             if not deployed_receipt_matches(receipt, service, versions.get(service), selected[service]):
                 return message('evidence_required', reason=f'Invalid deployment receipt for {service}')
             target = selected[service]
-            if not (target.get('mcp_url') or target.get('kube_server')):
+            if not (target.get('project_release') or target.get('mcp_url') or target.get('kube_server')):
                 endpoint = target['gateway_url'].rstrip('/') + target['verification_path']
                 pods = receipt.get('pod_verification')
                 if (receipt['verification'].get('url') != endpoint or not isinstance(pods, dict)
@@ -303,6 +379,10 @@ def finish_deployment(store, item, trial, directory, fields):
                 WHERE scope='tag' AND resource=? AND item_seq=?''', (receipt['image'], item['seq'])).fetchone()
             if not tag_locked:
                 return message('evidence_required', reason=f'Missing image tag lock for {service}')
+    if data.get('outcome') == 'success' and uses_project_publication(snapshot(item)):
+        requests, _, _, blocked = release_requests(store, item, directory)
+        if blocked or requests.keys() != evidence['services'].keys():
+            data.update(outcome='failed', summary=blocked or '后端项目部署授权在执行期间变更', retryable=False)
     if data.get('outcome') == 'success' and trial['phase'] != 'verify':
         result = repair_advance(store, item, data, config_directory=directory, deployment_worker=True)
     else:
@@ -312,6 +392,43 @@ def finish_deployment(store, item, trial, directory, fields):
         release_locks(store, item, tags_only=True)
         store.conn.execute('DELETE FROM deployment_claims WHERE attempt_id=?', (trial['attempt_id'],))
     return result
+
+
+def image_lock_held(store, item, expected, image):
+    return expected == image and store.conn.execute('''SELECT 1 FROM deployment_locks
+        WHERE scope='tag' AND resource=? AND item_seq=?''', (image, item['seq'])).fetchone() is not None
+
+
+def authorize_project_publication(store, item, trial, directory, fields):
+    if store.now >= datetime.fromisoformat(trial['deadline_at']):
+        return message('deployment_revoked', reason='发布尝试已到截止时间')
+    expected = {}
+    stage = trial['stage'] if trial['phase'] == 'verify' else trial['phase']
+    try:
+        if stage == FRONTEND_DEPLOY_STAGE:
+            from frontend_release import tag_for, with_project_base
+
+            request = frontend_request(store, item, directory)
+            if 'project_entry' in request:
+                expected[tag_for(with_project_base(request, fields.get('base_image')))] = request.get('project_target')
+        elif stage == DEPLOY_STAGE:
+            from backend_deploy import image_tag
+
+            requests, _, _, blocked = release_requests(store, item, directory)
+            if blocked:
+                return message('deployment_revoked', reason=blocked)
+            expected.update((image_tag(request), request.get('project_target')) for request in requests.values()
+                            if 'project_entry' in request)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return message('deployment_revoked', reason=str(error))
+    image = fields.get('image')
+    if not isinstance(image, str) or image not in expected or not image_lock_held(store, item, image, image):
+        return message('deployment_revoked', reason='发布镜像与本单授权或锁定标签不一致')
+    target = expected[image]
+    if target and not store.conn.execute('''SELECT 1 FROM deployment_locks
+            WHERE scope='target' AND resource=? AND item_seq=?''', (target['id'], item['seq'])).fetchone():
+        return message('deployment_revoked', reason='部署目标未由本单锁定')
+    return message('deployment_authorized')
 
 
 def deployment_action(action, marker, database, config_path, **fields):
@@ -326,6 +443,10 @@ def deployment_action(action, marker, database, config_path, **fields):
         stage = pending_worker_stage(store, item) if item else None
         if not stage:
             return message('deployment_not_pending')
+        try:
+            item_directory(database, item['marker'])
+        except (OSError, ValueError) as error:
+            return message('deployment_blocked', reason=str(error))
         if action == 'peek':
             return message('deployment_pending', stage=stage)
         if action == 'claim':
@@ -337,6 +458,8 @@ def deployment_action(action, marker, database, config_path, **fields):
             return message('stale_attempt')
         if action == 'lock_tags':
             return lock_image_tags(store, item, directory, fields)
+        if action == 'authorize_publish':
+            return authorize_project_publication(store, item, trial, directory, fields)
         if action == 'finish':
             return finish_deployment(store, item, trial, directory, fields)
         raise ValueError('Unknown deployment action')

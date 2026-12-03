@@ -13,7 +13,7 @@ from development_git import validate_operation, operation_history, apply_obligat
 from development_git_effects import (DIAGNOSTICS, failed_hooks, failed_hook_args, common_directory,
                                      git, integrate, prepare, commit, tracked_changes, tracked_dirty,
                                      validate_main_checkout, validate_worktree)
-from ledger import Ledger, encode, message, transaction
+from ledger import Ledger, encode, item_directory, message, registered_item_directory, transaction
 from material_sync_runner import checkout_lock, load_config, read_json, recover_proof
 from stage_runner import run_stage, utc_now, write_json
 
@@ -22,12 +22,16 @@ def pending_overlay(database, common):
     with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as conn:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='development_checkout_overlays'").fetchone():
             return None
-        row = conn.execute('''SELECT marker, operation_id, repository, source_root, target_branch, candidate
-                              FROM development_checkout_overlays WHERE common=?''', (str(common).casefold(),)).fetchone()
+        row = conn.execute('''SELECT overlays.marker, operation_id, repository, source_root, target_branch, candidate,
+                                     w.marker AS registered_marker FROM development_checkout_overlays overlays
+                              LEFT JOIN work_items w ON w.marker=overlays.marker WHERE common=?''',
+                           (str(common).casefold(),)).fetchone()
     if not row:
         return None
-    marker, operation, key, source, branch, candidate = row
-    directory = database.parent / 'items' / marker / 'development-git' / operation / 'host-git' / 'effects' / key / 'overlay'
+    marker, operation, key, source, branch, candidate, registered_marker = row
+    if registered_marker is None:
+        raise ValueError('The checkout recovery journal has no registered work item')
+    directory = item_directory(database, registered_marker) / 'development-git' / operation / 'host-git' / 'effects' / key / 'overlay'
     state_file = directory / 'state.json'
     if not state_file.exists():
         return None
@@ -256,14 +260,15 @@ def reconcile(database, common):
     pending = read_json(path)
     try:
         if (not pending or pending.get('common') != str(common)
-                or not re.fullmatch(r'[0-9a-f]{64}', pending.get('operation_id', ''))
-                or not re.fullmatch(r'HNF-[0-9a-f]{20}', pending.get('marker', ''))):
+                or not re.fullmatch(r'[0-9a-f]{64}', pending.get('operation_id', ''))):
             return False
-        folder = database.parent / 'items' / pending['marker'] / 'development-git' / pending['operation_id'] / 'host-git'
+        item_root = registered_item_directory(database, pending.get('marker'))
+        if item_root is None:
+            return False
         phase = pending.get('phase', 'host-git')
         if not re.fullmatch(r'host-git(?:-resume-[1-9][0-9]*)?', phase):
             return False
-        folder = folder.parent / phase
+        folder = item_root / 'development-git' / pending['operation_id'] / phase
         if folder.exists() and not recover_proof(folder, pending['operation_id'], phase, datetime.fromisoformat(pending['deadline_at'])):
             return False
         path.unlink()
@@ -280,7 +285,7 @@ def run_development_git(marker, database, config_path, project_root, *, recover=
     request = pending['request']
     context = request['context']
     deadline = datetime.fromisoformat(context['deadline_at'])
-    root = database.parent / 'items' / marker / 'development-git'
+    root = item_directory(database, context['marker']) / 'development-git'
     folder = root / operation / 'host-git'
     canonical = sorted({common_directory(Path(p['source_root']), context['deadline_at']) for p in context['repositories'].values()})
     with ExitStack() as stack:

@@ -68,6 +68,19 @@ class FrontendHostTests(unittest.TestCase):
     def run_host(self):
         return runner.run_frontend_e2e(self.marker, self.database, self.config, self.root)
 
+    def test_host_accepts_registered_unprefixed_marker(self):
+        old = self.item
+        self.marker = '3' * 20
+        self.item = self.root / 'items' / self.marker
+        relative_folder = self.folder.relative_to(old)
+        old.rename(self.item)
+        self.folder = self.item / relative_folder
+        with closing(sqlite3.connect(self.database)) as conn, conn:
+            conn.execute('UPDATE work_items SET marker=? WHERE seq=1', (self.marker,))
+        self.request()
+        self.assertEqual(runner.pending_frontend_e2e(self.marker, self.database, self.config)['status'],
+                         'host_e2e_pending')
+
     def test_legacy_snapshot_can_finish_after_project_adds_selectors(self):
         self.request()
         config = json.loads(self.config.read_text('utf-8'))

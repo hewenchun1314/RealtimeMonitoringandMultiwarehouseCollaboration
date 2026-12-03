@@ -9,12 +9,15 @@ from pathlib import Path
 import re
 from shutil import copy2, which
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 
 from deploy_state import backend_packaging
+from project_image import (authorize_publish, build_project_archive, committed_tree, project_tag,
+                           relative_parts, remaining_build_time)
 from runtime_paths import LOCAL_DIRECTORY
 from service_runtime import command_args
 
@@ -59,6 +62,9 @@ def image_tag(request):
     if (not re.fullmatch(r'[a-z0-9.-]+(?::[0-9]+)?', registry)
             or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]*(?:/[a-z0-9][a-z0-9_.-]*)*', repository)):
         raise DeploymentError('Invalid configured registry or image repository')
+    if 'project_entry' in request:
+        return project_tag(f'{registry}/{repository}', request['project_entry'], target['platform'],
+                           {request['service']: sha}, dependencies=request.get('build_dependencies'))
     packaging = backend_packaging(request['service'], request['service_config'])
     service = packaging.get('version_key', repository.rsplit('/', 1)[-1])
     root = Path(request['backend_root']).resolve()
@@ -137,6 +143,8 @@ def build_image(request, tag):
     platform = target['platform']
     if platform not in ('linux/amd64', 'linux/arm64'):
         raise DeploymentError('The publisher requires linux/amd64 or linux/arm64')
+    if 'project_entry' in request:
+        return build_backend_project_image(request, tag)
     command('docker', 'buildx', 'version', timeout=30)
     with TemporaryDirectory(prefix='zentao-publish-') as temp:
         root = Path(temp)
@@ -164,6 +172,47 @@ def build_image(request, tag):
         command('docker', 'buildx', 'build', '--platform', platform, '--load', '--tag', tag,
                 '--build-arg', f'VCS_REF={request["sha"]}', str(context))
     return local_image(tag, platform, request['sha'])
+
+
+def backend_project_archive(request, tag, folder):
+    platform = request['target']['platform']
+    repository = Path(request['repository'])
+    workspace = Path(request['backend_root']).resolve(strict=True)
+    service, version = request['service'], request['sha']
+    service_path = repository.name
+    if len(relative_parts(service_path)) != 1:
+        raise DeploymentError('The service checkout has an invalid directory name')
+    if not repository.resolve(strict=True).is_relative_to(workspace):
+        raise DeploymentError('The service checkout is outside the approved workspace')
+    source = folder / 'source'
+    committed_tree(repository, version, source / service_path, command)
+    dependencies = {}
+    for key, sha in sorted(request.get('build_dependencies', {}).items()):
+        if len(relative_parts(key)) != 1 or key.casefold() == service_path.casefold():
+            raise DeploymentError('The build dependency has an invalid or conflicting directory name')
+        checkout_root = (workspace / key).resolve(strict=True)
+        if checkout_root != workspace / key:
+            raise DeploymentError('The build dependency is outside its approved directory')
+        committed_tree(checkout_root, sha, source / key, command)
+        dependencies[key] = {'path': key, 'sha': sha}
+    data = {'operation': 'backend_image', 'marker': request['marker'], 'attempt_id': request['attempt_id'],
+            'source_root': str(source), 'platform': platform, 'versions': {service: version},
+            'image_tag': tag, 'service': service, 'service_path': service_path, 'dependencies': dependencies}
+    evidence = (Path(request['receipt_path']).parent / 'attempts' / request['attempt_id'] /
+                'project-build' / folder.name)
+    return build_project_archive(request['project_entry'], data, folder / 'output',
+                                 timeout=remaining_build_time(request), revision=version,
+                                 evidence_directory=evidence)
+
+
+def build_backend_project_image(request, tag):
+    with TemporaryDirectory(prefix='zt-image-') as directory:
+        folder = Path(directory).resolve(strict=True)
+        archive, digest = backend_project_archive(request, tag, folder)
+        command('docker', 'load', '--input', str(archive))
+        if local_image(tag, request['target']['platform'], request['sha']) != digest:
+            raise DeploymentError('Loaded backend image does not match the verified archive')
+        return digest
 
 
 def remote_image(tag, platform):
@@ -431,6 +480,15 @@ def publish(request):
     tag = image_tag(request)
     if request.get('expected_image_tag', tag) != tag:
         raise DeploymentError('Image tag no longer matches the acquired release lock')
+    if 'project_push_entry' in request:
+        from project_publication import run_publication
+
+        def build(folder):
+            return backend_project_archive(request, tag, folder)
+
+        return run_publication(request, path, image=tag, versions={request['service']: sha},
+                               platform=target['platform'], build=build,
+                               facts={'service': request['service'], 'sha': sha, 'target': target})
     expected = {'service': request['service'], 'sha': sha, 'target': target, 'image': tag}
     receipt = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
     if receipt and any(receipt.get(key) != value for key, value in expected.items()):
@@ -443,6 +501,7 @@ def publish(request):
         save_receipt(path, receipt)
 
     try:
+        authorize_publish(request, tag)
         record('preflight')
         use_mcp = bool(target.get('mcp_url'))
         if use_mcp:
@@ -470,6 +529,7 @@ def publish(request):
             # Recheck the tag after the build and before any write.
             remote = remote_image(tag, platform)
             if remote is None:
+                authorize_publish(request, tag)
                 command('docker', 'push', tag)
                 remote = remote_image(tag, platform)
         if not remote or remote['config_digest'] != config or remote['sha'] != sha:
@@ -480,6 +540,7 @@ def publish(request):
             raise DeploymentError('Published tag digest changed since the prior attempt')
         record('deployment_update', digest=digest, platform_digest=platform_digest)
         reference = tag.rsplit(':', 1)[0] + '@' + digest
+        authorize_publish(request, tag)
         if use_mcp:
             from deploy_state import release_verification
 
@@ -505,7 +566,8 @@ def publish(request):
         receipt.update(status='deployed', verification=verification, stage='complete')
         save_receipt(path, receipt)
         return receipt
-    except (DeploymentError, OSError, ValueError, KeyError, TypeError, IndexError, ET.ParseError) as error:
+    except (DeploymentError, OSError, ValueError, KeyError, TypeError, IndexError, ET.ParseError,
+            subprocess.SubprocessError, tarfile.TarError) as error:
         receipt.update(status='failed', reason=str(error) if isinstance(error, DeploymentError)
                        else 'Publication could not read or verify required data')
         save_receipt(path, receipt)

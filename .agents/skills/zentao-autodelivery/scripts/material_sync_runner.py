@@ -13,7 +13,7 @@ from time import monotonic
 from uuid import uuid4
 
 from portable_lock import file_lock
-from ledger import Ledger, item_identity, message, transaction, validate_config
+from ledger import Ledger, item_directory, item_identity, message, registered_item_directory, transaction, validate_config
 from material_sync import git_until, requirement_checkout
 from stage_runner import recover_job_stop, run_stage, utc_now, write_json
 from workflow import (active_material_trial, compute_material_attempt, publish_material_result,
@@ -134,10 +134,12 @@ def reconcile_pending_git(database, checkout):
             if operation == 'preflight':
                 phase = 'git-preflight'
                 folder = database.parent / 'worker-probes' / previous['run_id'] / phase
-            elif operation == 'material-sync' and re.fullmatch(r'HNF-[0-9a-f]{20}', previous.get('marker', '')):
+            elif operation == 'material-sync':
                 phase = 'host-sync'
-                folder = (database.parent / 'items' / previous['marker'] / 'material-sync'
-                          / previous['run_id'] / phase)
+                directory = registered_item_directory(database, previous.get('marker'))
+                if directory is None:
+                    raise ValueError('invalid pending operation identity')
+                folder = directory / 'material-sync' / previous['run_id'] / phase
             else:
                 raise ValueError('invalid pending operation identity')
             # run_stage creates its phase directory before spawning. Absence
@@ -170,10 +172,10 @@ def run_material_sync(marker, database, config_path, project_root, *, recover=Fa
     data = pending['data']
     config = load_config(config_path)
     with transaction(database) as conn:
-        _, _, checkout = active_material_trial(Ledger(conn, config, utc_now()), data, config_path.parent)
+        item, _, checkout = active_material_trial(Ledger(conn, config, utc_now()), data, config_path.parent)
     if checkout is None:
         return message('material_sync_inactive')
-    root = database.parent / 'items' / marker / 'material-sync'
+    root = item_directory(database, item['marker']) / 'material-sync'
     phase = 'host-sync'
     folder = root / data['attempt_id'] / phase
     deadline = datetime.fromisoformat(pending['deadline_at'])

@@ -11,7 +11,7 @@ from urllib.request import Request
 from uuid import uuid4
 
 from intake_scope import matches_source, source_of
-from ledger import Ledger, transaction
+from ledger import Ledger, item_directory, transaction
 from monitor_intake import pages
 from task_remote import ZenTaoError, get_remote
 from writeback import authorize_writeback, claim_writeback, confirm_writeback
@@ -26,10 +26,7 @@ def rows(value):
 
 
 def attachment(database, item, payload):
-    items = (database.parent / 'items').resolve()
-    directory = (items / item['marker']).resolve()
-    if directory.parent != items:
-        raise ValueError('Invalid item evidence directory')
+    directory = item_directory(database, item['marker'])
     path = Path(payload['path'])
     if not path.is_absolute():
         if len(path.parts) == 1:

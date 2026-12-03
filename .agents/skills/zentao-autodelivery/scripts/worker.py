@@ -7,7 +7,6 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import sqlite3
 import sys
@@ -19,8 +18,9 @@ from backend_deploy_runner import deployment_action, run_deployment
 from backend_dependencies import worker_roots
 from desktop_runtime import runtime_check
 from deploy_state import FRONTEND_DEPLOY_STAGE, GIT_PUSH_STAGES
-from ledger import validate_config
+from ledger import item_directory, validate_config
 from portable_lock import file_lock
+from project_delivery import uses_project_delivery
 from runtime_paths import LOCAL_DIRECTORY
 import git_broker
 from frontend_release_runner import run_frontend_release
@@ -103,8 +103,8 @@ def worker_prompt(operation, item):
     binding = {'item': identity, 'request_id': item['request_id'], 'chat_id': item['chat_id']}
     source_context = ''
     admitted = json.loads(item['config_snapshot'] or '{}')
-    from browser_profile import browser_runner
-    runner = browser_runner(admitted.get('e2e', {}))
+    from browser_profile import receipt_runner
+    runner = receipt_runner(admitted)
     evidence_key = 'browser_receipt' if runner == 'playwright' else 'agentlimb_receipt'
     if admitted.get('zentao', {}).get('scope_mode') == 'project_or_product':
         with closing(sqlite3.connect(DATABASE_PATH.as_uri() + '?mode=ro', uri=True)) as conn:
@@ -112,7 +112,8 @@ def worker_prompt(operation, item):
         source_context = ('本单按“所属项目或所属产品”接收，绑定中的 project_id 是自动化队列项目，'
                           '不代表原单必须关联此项目。原始归属：' + (source[0] if source else '待复核') + '。'
                           '按工单快照中 product_id 或实际项目复核原单；禁止改写原单项目来迁就账本。')
-    if admitted.get('e2e_attestation') == 'launch' and admitted.get('e2e', {}).get('after_integration'):
+    project_delivery = uses_project_delivery(admitted)
+    if project_delivery or (admitted.get('e2e_attestation') == 'launch' and admitted.get('e2e', {}).get('after_integration')):
         e2e_request = (
             '新的前端正式验收取得 host_e2e 后，仅编写 JSON 页面场景（entry_path、可选 work_area/checks、'
             'cases 或 steps），按回执路径提交 host-request.json，只填 attempt_id 和本工单相对 scenario 路径。'
@@ -137,7 +138,8 @@ def worker_prompt(operation, item):
         '按 references/branches.md 组织逐文件协调，取得解决内容和复验依据，以新事件提交 resolutions。'
         '读到 integration_retry_required 表示原工作区已恢复，立即在同一 integration 阶段用新事件续办。'
         f'{e2e_request}'
-        '按本单配置快照和账本选仓回执读取项目 AGENTS.md。前端验证先读基座指引再读涉及的子应用，'
+        '按本单配置快照和账本选仓回执读取项目 AGENTS.md。前端有基座时先读基座再读涉及的子应用，'
+        '独立前端直接读所选应用仓的根指引。'
         '后端先读父工作区指引再读涉及的服务。以这些指引识别项目打包、登录和验收入口。'
         f'宿主执行后读取回执路径或同一目录的 {runner}.json，以 evidence.{evidence_key} 登记账本原尝试。'
         '若返回 frontend_delivery_busy，结束本轮等待当前交付单完成。'
@@ -356,12 +358,12 @@ def run(operation, marker, cli):
         item = None
         output = DATABASE_PATH.parent / 'worker-probes' / uuid4().hex
     else:
-        if not marker or not re.fullmatch(r'HNF-[0-9a-f]{20}', marker):
+        if not isinstance(marker, str) or not marker:
             raise ValueError('A stable work-item marker is required')
         item = read_item(marker)
         if item is None:
             raise ValueError('Unknown work-item marker')
-        output = DATABASE_PATH.parent / 'items' / marker / 'worker'
+        output = item_directory(DATABASE_PATH, item['marker']) / 'worker'
     output.mkdir(parents=True, exist_ok=True)
     lock = nullcontext(True) if operation == 'probe' else file_lock(output / 'worker.lock')
     with lock as acquired:

@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -46,6 +47,45 @@ class DeployRouteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'deployment'):
             validate_config(config)
 
+    def test_project_deployment_accepts_non_rancher_target_and_checks_immutable_readback(self):
+        from deploy_state import deployed_receipt_matches, target_key, validate_configured_targets
+
+        selected = {'registry': 'registry.example.test', 'image_repository': 'first/web', 'platform': 'linux/amd64',
+                    'project_release': {'id': 'github/release/staging', 'options': {'workflow': 'release.yml'}}}
+        config = {'runtime': {'project_delivery_mode': 'agents_v1', 'project_release_mode': 'project'},
+                  'development': {'backend_bundle': {'services': {'web': {'deployment': {
+                      'enabled': True, 'target': 'test', 'targets': {'test': selected}}}}}}}
+        validate_configured_targets(config)
+        self.assertEqual(target_key(selected), 'github/release/staging')
+
+        sha, digest, config_digest = 'a' * 40, 'sha256:' + 'b' * 64, 'sha256:' + 'c' * 64
+        image = 'registry.example.test/first/web:zt-fixture'
+        reference = image.rsplit(':', 1)[0] + '@' + digest
+        receipt = {'status': 'deployed', 'service': 'web', 'sha': sha, 'target': selected, 'image': image,
+                   'digest': digest, 'config_digest': config_digest,
+                   'publication': {'status': 'published', 'image': image, 'digest': digest,
+                                   'config_digest': config_digest},
+                   'deployment': {'status': 'deployed', 'target_id': selected['project_release']['id'],
+                                  'image': reference, 'evidence': {'run': 'fixture'}},
+                   'verification': {'sha': sha, 'provider': 'project', 'image': reference}}
+        self.assertTrue(deployed_receipt_matches(receipt, 'web', sha, selected))
+        for bad_deployment in ({**receipt['deployment'], 'target_id': 'wrong'},
+                               {**receipt['deployment'], 'image': image},
+                               {**receipt['deployment'], 'evidence': {}}):
+            self.assertFalse(deployed_receipt_matches({**receipt, 'deployment': bad_deployment}, 'web', sha, selected))
+
+    def test_project_frontend_can_deploy_without_rancher_and_only_neutral_target(self):
+        from deploy_state import validate_frontend_release
+
+        deployment = {'enabled': True, 'image_repository': 'registry.example.test/first/web',
+                      'platform': 'linux/amd64', 'project_release': {'id': 'first/staging'}}
+        config = {'runtime': {'project_delivery_mode': 'agents_v1', 'project_release_mode': 'project'},
+                  'development': {'frontend_bundle': {'deployment': deployment}}}
+        validate_frontend_release(config)
+        deployment['project_release'] = {'id': '../not-a-lock'}
+        with self.assertRaisesRegex(ValueError, 'project_release'):
+            validate_frontend_release(config)
+
 
 class DeployWorkerTests(unittest.TestCase):
     def setUp(self):
@@ -91,6 +131,102 @@ class DeployWorkerTests(unittest.TestCase):
         from deploy_control import deployment_action
 
         return deployment_action(operation, marker, self.database, self.config_path, **fields)
+
+    def test_project_build_reserves_exact_tag_and_rechecks_live_authority(self):
+        from backend_deploy import image_tag
+
+        self.config['workspaces']['backend'] = '.'
+        source = self.root / 'smart-geo'
+        source.mkdir()
+        git = ['git', '-C', str(source)]
+        options = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE, 'check': True}
+        subprocess.run([*git, 'init'], **options)
+        (source / 'AGENTS.md').write_text('```zentao-delivery\n{"backend_image":["python","build.py"]}\n```\n',
+                                         encoding='utf-8')
+        (source / 'build.py').write_text('# fixture script\n', encoding='utf-8')
+        subprocess.run([*git, 'add', '.'], **options)
+        subprocess.run([*git, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+                        'commit', '-m', 'fixture'], **options)
+        sha = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+        self.config['runtime'].update(project_delivery_mode='agents_v1', project_delivery_executor=[sys.executable],
+                                      project_delivery_e2e_executor=[sys.executable, 'fixture-e2e'],
+                                      project_delivery_sources={'backend:smart-geo': sha})
+        marker = self.setup_item(1)
+        self.config_path.write_text(encode(self.config), encoding='utf-8')
+        claim = self.action('claim', marker)
+        self.assertEqual(claim['status'], 'deployment_claimed')
+        request = claim['requests']['smart-geo']
+        self.assertEqual(request['project_entry']['sha'], sha)
+        expected = image_tag(request)
+        wrong = expected.rsplit(':', 1)[0] + ':other'
+        with self.assertRaisesRegex(ValueError, 'pinned'):
+            self.action('lock_tags', marker, attempt_id=claim['attempt_id'], tags=[wrong])
+        self.assertEqual(self.action('lock_tags', marker, attempt_id=claim['attempt_id'], tags=[expected])['status'],
+                         'deployment_tags_locked')
+        self.config['runtime']['project_delivery_mode'] = 'legacy'
+        self.config_path.write_text(encode(self.config), encoding='utf-8')
+        self.assertEqual(self.action('authorize_publish', marker, attempt_id=claim['attempt_id'], image=expected)['status'],
+                         'deployment_authorized')
+        self.config['development']['backend_bundle']['services']['smart-geo']['deployment']['enabled'] = False
+        self.config_path.write_text(encode(self.config), encoding='utf-8')
+        self.assertEqual(self.action('authorize_publish', marker, attempt_id=claim['attempt_id'], image=expected)['status'],
+                         'deployment_revoked')
+
+    def test_project_publication_requires_both_entries_and_keeps_target_lock(self):
+        from backend_deploy import image_tag
+
+        self.config['runtime'].update(project_delivery_mode='agents_v1', project_release_mode='project',
+                                      project_delivery_executor=[sys.executable, 'build'],
+                                      project_publish_executor=[sys.executable, 'publish'],
+                                      project_deploy_executor=[sys.executable, 'deploy'],
+                                      project_delivery_e2e_executor=[sys.executable, 'fixture-e2e'],
+                                      project_delivery_sources={'backend:smart-geo': self.sha})
+        deployment = self.config['development']['backend_bundle']['services']['smart-geo']['deployment']
+        target = {'registry': 'registry.example.test', 'image_repository': 'standalone', 'platform': 'linux/amd64',
+                  'project_release': {'id': 'gitops/test', 'options': {'channel': 'staging'}}}
+        deployment['targets']['test'] = target
+        self.config['development']['frontend_bundle']['deployment']['enabled'] = False
+        marker = self.setup_item(1)
+        other = self.setup_item(2)
+        self.config_path.write_text(encode(self.config), encoding='utf-8')
+
+        def entry(admitted, current, directory, kind, *, keys):
+            self.assertEqual(keys, ('smart-geo',))
+            return {'kind': kind, 'sha': self.sha}
+
+        with patch('project_delivery.resolve_entry', side_effect=entry):
+            claim = self.action('claim', marker)
+            request = claim['requests']['smart-geo']
+            self.assertEqual(request['project_push_entry']['kind'], 'backend_image_push')
+            self.assertEqual(request['project_deploy_entry']['kind'], 'backend_deploy')
+            self.assertEqual(request['project_target'], target['project_release'])
+            self.assertIsNone(claim['gateway_url'])
+            self.assertEqual(self.action('claim', other)['status'], 'deployment_busy')
+            image = image_tag(request)
+            fields = {'attempt_id': claim['attempt_id']}
+            self.assertEqual(self.action('lock_tags', marker, **fields, tags=[image])['status'],
+                             'deployment_tags_locked')
+            self.assertEqual(self.action('authorize_publish', marker, **fields, image=image)['status'],
+                             'deployment_authorized')
+            digest, config_digest = 'sha256:' + 'c' * 64, 'sha256:' + 'd' * 64
+            immutable = image.rsplit(':', 1)[0] + '@' + digest
+            receipt = {'status': 'deployed', 'service': 'smart-geo', 'sha': self.sha, 'target': request['target'],
+                       'image': image, 'digest': digest, 'config_digest': config_digest,
+                       'publication': {'status': 'published', 'image': image, 'digest': digest,
+                                       'config_digest': config_digest},
+                       'deployment': {'status': 'deployed', 'target_id': request['project_target']['id'],
+                                      'image': immutable, 'evidence': {'health': 'ready'}},
+                       'verification': {'sha': self.sha, 'provider': 'project', 'image': immutable}}
+            target['project_release']['options']['channel'] = 'newly-selected'
+            self.config_path.write_text(encode(self.config), encoding='utf-8')
+            self.assertEqual(self.action('authorize_publish', marker, **fields, image=image)['status'],
+                             'deployment_revoked')
+            self.assertEqual(self.action('finish', marker, **fields, outcome='success', summary='fixture',
+                                         evidence={'services': {'smart-geo': receipt}, 'skipped': []})['status'],
+                             'attempt_finished')
+            with closing(sqlite3.connect(self.database)) as conn:
+                self.assertEqual(conn.execute('SELECT outcome FROM attempts WHERE attempt_id=?',
+                                             (fields['attempt_id'],)).fetchone()[0], 'failed')
 
     def test_worker_exclusively_claims_and_locks_same_target(self):
         marker = self.setup_item(1)

@@ -209,7 +209,7 @@ def run_stage(attempt_id, phase, deadline, cwd, evidence_dir, prompt, command, *
     mechanism = 'windows_job_object' if os.name == 'nt' else 'posix_session'
     evidence = {'mechanism': mechanism, 'working_directory': str(cwd), 'job_host': gethostname()}
     environment = dict(os.environ if env is None else env)
-    environment['npm_config_cache'] = str(LOCAL_DIRECTORY / 'npm-cache')
+    environment.setdefault('npm_config_cache', str(LOCAL_DIRECTORY / 'npm-cache'))
     if utc_now() >= deadline:
         result.update(outcome='timed_out', stop_confirmed=True,
                       stop_evidence={**evidence, 'worker_started': False, 'owned_processes_at_stop': 0,

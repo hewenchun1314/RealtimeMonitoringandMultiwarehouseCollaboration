@@ -81,7 +81,7 @@ def save_scan(store, data):
 
     for (kind, item_id), (_, _, title, assigned, status, priority) in normalized.items():
         current_eligibility = int(eligible(zentao, kind, assigned, status))
-        marker = 'HNF-' + hashlib.sha256(encode((*scope, kind, item_id)).encode()).hexdigest()[:20]
+        marker = hashlib.sha256(encode((*scope, kind, item_id)).encode()).hexdigest()[:20]
         state = 'baseline' if latest is None else ('queued' if current_eligibility else 'ineligible')
         store.conn.execute('''
             INSERT INTO work_items(instance, project_id, kind, item_id, title, assigned_to,

@@ -11,7 +11,7 @@ import subprocess
 from backend_dependencies import backend_services, writable_dependencies
 from branch_check import branch_context, git, is_repo_root, planned_applications, source_workspace, valid_target
 from execution import active_attempt, execution_matches
-from ledger import Ledger, encode, item_identity, message, require_text, transaction
+from ledger import Ledger, encode, item_directory, item_identity, message, require_text, transaction
 from route_execution import get_split, repository_plan, snapshot, stage_evidence, task_scope
 
 ACTIONS = {'branch_prepare': 'prepare', 'candidate_commit': 'commit', 'integration_merge': 'integrate'}
@@ -267,6 +267,7 @@ def operation_history(conn, database, context, exclude=None):
     attempt; the current operation still gets fresh binding and stop validation.
     """
     history = []
+    item_root = item_directory(database, context['marker'])
     for row in conn.execute('SELECT * FROM development_git_operations WHERE item_seq=? AND kind=? ORDER BY created_at,rowid',
                             (context['item_seq'], context['kind'])):
         if row['operation_id'] == exclude:
@@ -281,7 +282,7 @@ def operation_history(conn, database, context, exclude=None):
             old = previous['repositories'].get(key, {})
             if any(old.get(field) != proof.get(field) for field in ('source_root', 'worktree_branch', 'target_branch')):
                 continue
-            journal = database.parent / 'items' / context['marker'] / 'development-git' / row['operation_id'] / 'host-git' / 'effects' / key
+            journal = item_root / 'development-git' / row['operation_id'] / 'host-git' / 'effects' / key
             saved = journal / 'result.json'
             value = published.get(key)
             if value is None and saved.is_file():

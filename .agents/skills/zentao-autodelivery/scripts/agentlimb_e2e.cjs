@@ -201,13 +201,16 @@ function loadedLaunch(proof, expectedGateway) {
 
 async function checkPage(browser, options, scenario) {
   const { baseUrl, loginPath, platformPath, entryPath, workArea, username, checks, resources, postMerge, launchProof } = options;
-  const selectors = { ...LEGACY_SELECTORS, ...options.selectors };
-  if (!launchProof && !checks?.length) throw new Blocked('test-data-profile');
-  const platform = new URL(platformPath, baseUrl).href;
-  const login = new URL(loginPath, baseUrl).href;
+  const projectListeners = options.projectListeners;
+  const publicPage = options.projectDelivery && !loginPath;
+  const selectors = { ...(options.projectDelivery ? {} : LEGACY_SELECTORS), ...options.selectors };
+  if (!launchProof && !projectListeners && !checks?.length) throw new Blocked('test-data-profile');
+  const platform = platformPath ? new URL(platformPath, baseUrl).href : null;
+  const login = loginPath ? new URL(loginPath, baseUrl).href : null;
   const entry = new URL(entryPath, baseUrl).href;
   const evaluate = expression => browser.evaluate(`(() => { const composedMatches = ${composedMatches}; return (${expression}); })()`);
-  const inspect = () => evaluate(`(${pageState})(${JSON.stringify(username)}, ${JSON.stringify(selectors)})`);
+  const inspect = () => publicPage ? browser.evaluate('({url:location.href,login:false})') :
+    evaluate(`(${pageState})(${JSON.stringify(username)}, ${JSON.stringify(selectors)})`);
   const click = async selector => {
     const clicked = await evaluate(`(() => { const target = composedMatches(${JSON.stringify(selector)})[0]; if (!target) return false; target.click(); return true; })()`);
     return clicked;
@@ -267,6 +270,7 @@ async function checkPage(browser, options, scenario) {
   try {
     await until(async () => {
       session = await inspect();
+      if (publicPage) return session.url === entry;
       if (session.url === entry && !session.login && (!workArea || session.workArea)) return true;
       if (session.url === login && session.autofilled && !submitted) {
         submitted = await click(selectors.submit);
@@ -287,7 +291,7 @@ async function checkPage(browser, options, scenario) {
 
   if (options.workAreaPath) {
     await until(async () => (await inspect()).workArea === workArea, 'work-area', 'business-page-work-area');
-  } else if (workArea && session.workArea !== workArea) {
+  } else if (!publicPage && workArea && session.workArea !== workArea) {
     await browser.navigate(platform);
     await until(() => click(selectors.work_area_trigger), 'work-area', 'work-area-trigger');
     const item = `(${exactText})(${JSON.stringify(selectors.work_area_item)},${JSON.stringify(workArea)})`;
@@ -299,7 +303,8 @@ async function checkPage(browser, options, scenario) {
 
   const authenticatedLocation = async () => {
     const state = await inspect();
-    if (state.login || state.url === login || new URL(state.url).origin !== new URL(baseUrl).origin) {
+    if ((!publicPage && (state.login || state.url === login)) ||
+        new URL(state.url).origin !== new URL(baseUrl).origin) {
       throw new Blocked('waiting-login');
     }
     return state.url;
@@ -329,6 +334,9 @@ async function checkPage(browser, options, scenario) {
   }
 
   const verifyResources = async () => {
+    if (projectListeners) {
+      return until(() => browser.observedProjectResources(projectListeners), 'candidate-resource');
+    }
     if (launchProof) {
       const query = '(' + loadedLaunch + ')(' + JSON.stringify(launchProof) + ',' +
         JSON.stringify(options.gatewayHash || '') + ')';
@@ -366,7 +374,7 @@ async function checkPage(browser, options, scenario) {
     }
     return verified;
   };
-  const evidence = launchProof ? { version_attestation: 'launch' } :
+  const evidence = launchProof || projectListeners ? { version_attestation: 'launch' } :
     { candidate_resources: await verifyResources() };
   if (options.workAreaPath) evidence.work_area = workArea;
   let scenarioCases;
@@ -378,7 +386,7 @@ async function checkPage(browser, options, scenario) {
       scenarioError = error;
     }
     await authenticatedLocation();
-    if (launchProof && scenarioError?.stage === 'candidate-resource') return scenarioResult(scenarioError);
+    if ((launchProof || projectListeners) && scenarioError?.stage === 'candidate-resource') return scenarioResult(scenarioError);
     if (postMerge) evidence.candidate_resources = await verifyResources();
     if (scenarioError) return { ...scenarioResult(scenarioError), checks: passedChecks, ...evidence };
   }

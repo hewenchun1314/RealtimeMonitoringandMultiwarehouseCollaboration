@@ -16,8 +16,11 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from ledger import registered_item_directory
 from portable_lock import file_lock
 from browser_profile import browser_config, browser_runner
+from project_delivery import executor_command, uses_project_delivery
+from project_e2e import project_e2e_profile, project_resource_evidence, verified_project_listeners
 from runtime_paths import CONFIG_PATH, DATABASE_PATH, LOCAL_DIRECTORY, PROJECT_ROOT
 from service_runtime import command_args, resolve_command
 from merged_e2e_sources import RuntimeSourcesChanged, merged_workspace, prepare_committed_sources, verify_runtime_sources
@@ -53,6 +56,9 @@ def browser_options(config, args):
     e2e = config['e2e']
     if not e2e.get('enabled', True):
         raise ValueError('E2E is disabled')
+    item_dir = registered_item_directory(DATABASE_PATH, args.marker) if args.marker else None
+    if args.marker and item_dir is None:
+        raise ValueError('Unknown work-item marker')
     settings = browser_config(e2e)
     profile = json.loads(args.profile.read_text(encoding='utf-8-sig')) if args.profile else {}
     if not isinstance(profile, dict):
@@ -68,14 +74,25 @@ def browser_options(config, args):
     if checks and not any(check.get('action', 'visible') == 'visible' for check in checks):
         raise ValueError('Preflight requires an explicit read assertion')
     workspace = (CONFIG_PATH.parent / config['workspaces'][e2e['workspace']]).resolve(strict=True)
+    project = uses_project_delivery(config)
+    login = e2e.get('login', {})
     options = {
         'workspace': str(workspace),
         'baseUrl': local_origin(args.base_url or settings['preflight_origin']),
-        'loginPath': relative_url(e2e['login']['path']), 'platformPath': relative_url(e2e['platform_entry_path']),
         'entryPath': relative_url(profile.get('entry_path') or settings['preflight_entry_path']),
-        'workArea': profile.get('work_area') or e2e['default_work_area']['name'], 'checks': checks,
-        'username': e2e['login'].get('username', ''),
+        'workArea': profile.get('work_area') or e2e.get('default_work_area', {}).get('name'), 'checks': checks,
+        'username': login.get('username', ''),
     }
+    if not project or login:
+        options.update(loginPath=relative_url(login['path']),
+                       platformPath=relative_url(e2e.get('platform_entry_path', login['path'])))
+    if project:
+        options.update(projectDelivery=True, diagnosticPrefixes=e2e.get('diagnostic_prefixes', []))
+        if (module := os.getenv('ZENTAO_PLAYWRIGHT_MODULE')):
+            path = Path(module)
+            if not path.is_absolute():
+                raise ValueError('ZENTAO_PLAYWRIGHT_MODULE must point to a host-owned Playwright installation')
+            options['playwrightModule'] = str(path.resolve(strict=True))
     selectors = e2e.get('selectors', {})
     if (not isinstance(selectors, dict) or any(not isinstance(value, str) or not value.strip()
                                                  for value in selectors.values())):
@@ -87,8 +104,9 @@ def browser_options(config, args):
         options['loginFile'] = str(LOCAL_DIRECTORY / 'e2e-login.json')
     if browser_runner(e2e) == 'playwright':
         options.update(runner='playwright', channel=os.getenv('ZENTAO_PLAYWRIGHT_CHANNEL') or
-                       settings.get('channel') or ('chrome' if os.name == 'nt' else None),
-                       authState=str(LOCAL_DIRECTORY / 'e2e-browser-state.json'))
+                       settings.get('channel') or ('chrome' if os.name == 'nt' else None))
+        if not project or login:
+            options['authState'] = str(LOCAL_DIRECTORY / 'e2e-browser-state.json')
         if args.startup_log:
             options['trace'] = str(args.startup_log.resolve().with_name('browser-trace.zip'))
     else:
@@ -96,9 +114,8 @@ def browser_options(config, args):
                        host=os.getenv('ZENTAO_AGENTLIMB_HOST') or str(Path.home() / '.agentlimb/host/mcp-server.mjs'))
     if args.scenario:
         scenario = args.scenario.resolve(strict=True)
-        item_dir = DATABASE_PATH.parent / 'items' / (args.marker or '')
-        local_scenario = scenario.is_relative_to(PROJECT_ROOT) or (
-            re.fullmatch(r'HNF-[0-9a-f]{20}', args.marker or '') and scenario.is_relative_to(item_dir))
+        local_scenario = item_dir is not None and (scenario.is_relative_to(item_dir) or (
+            scenario.is_relative_to(PROJECT_ROOT) and not scenario.is_relative_to(item_dir.parent)))
         automatic = config.get('e2e_attestation') == 'launch' and e2e.get('after_integration') is True
         if not (args.marker and args.base_url and args.startup_log and local_scenario and (checks or automatic)):
             raise ValueError('Acceptance requires a work item, candidate startup and a local scenario')
@@ -109,9 +126,53 @@ def browser_options(config, args):
             options['automaticAttestation'] = True
         else:
             options['resources'] = resource_profile(profile.get('candidate_resources'))
-    elif args.marker or args.base_url:
+    elif args.marker or (args.base_url and not project):
         raise ValueError('Candidate parameters require an acceptance scenario')
     return options
+
+
+def project_browser_options(config, args):
+    from project_delivery import execute_entry, resolve_entry
+
+    if not config.get('e2e', {}).get('enabled', True) or args.startup_log is None:
+        raise ValueError('Project E2E requires a supervised, enabled run')
+    root = (CONFIG_PATH.parent / config['workspaces']['frontend']).resolve(strict=True)
+    options = {'workspace': str(root), 'automaticAttestation': True}
+    if args.scenario:
+        options['scenario'] = str(args.scenario.resolve(strict=True))
+        deployment = acceptance_setup(config, options, args)
+        data = json.loads(args.profile.read_text(encoding='utf-8-sig'))
+        entry_path = relative_url(data['entry_path'])
+    else:
+        deployment, entry_path = {}, None
+    versions = options.get('candidateVersions', {})
+    current = json.loads(CONFIG_PATH.read_text(encoding='utf-8-sig'))
+    executor = project_e2e_executor(config, current)
+    entry = resolve_entry(config, current, CONFIG_PATH.parent, 'frontend_e2e', keys=versions)
+    request = {'operation': 'frontend_e2e' if args.scenario else 'frontend_e2e_preflight',
+               'entry_path': entry_path, 'versions': versions, 'gateway': options.get('gatewayUrl'),
+               'marker': args.marker, 'attempt_id': options.get('attemptId')}
+    adapter = execute_entry(entry, request, args.startup_log.parent / 'project-e2e-profile', timeout=45)
+    profile = project_e2e_profile(adapter, versions)
+    browser = {key: profile[key] for key in ('preflight_entry_path', 'preflight_checks', 'channel') if key in profile}
+    browser.setdefault('preflight_entry_path', '/')
+    e2e = {**profile, 'workspace': 'frontend', 'runner': 'playwright', 'enabled': True,
+           'after_integration': True, 'playwright': browser}
+    host_username = config.get('e2e', {}).get('login', {}).get('username')
+    if profile.get('login') and host_username:
+        e2e['login'] = {**profile['login'], 'username': host_username}
+    adapted = {**config, 'e2e_attestation': 'launch', 'e2e': e2e}
+    normalized_args = SimpleNamespace(**{**vars(args), 'base_url': profile['origin'] if args.scenario else None})
+    e2e['playwright']['preflight_origin'] = profile['origin']
+    browser_options_ = browser_options(adapted, normalized_args)
+    browser_options_['projectEntry'] = {key: entry[key] for key in ('owner', 'sha', 'script')}
+    browser_options_['projectExecutor'] = executor
+    browser_options_['projectRuntimeDirectory'] = str(Path(entry['repository']).relative_to(root))
+    if args.scenario:
+        browser_options_.update(options)
+        if profile.get('witness', 'listeners') == 'listeners':
+            browser_options_['projectListeners'] = profile['application_ports']
+    return adapted, browser_options_, deployment
 
 
 def resource_profile(resources):
@@ -211,7 +272,7 @@ def acceptance_setup(config, options, args):
     if handoff.get('outcome') != 'success' or evidence.get('deployment') != deployment:
         raise ValueError('Deployed acceptance requires the current handoff and a candidate startup log')
     gateway = deployment_gateway(evidence['gateway_url'])
-    if any(service not in targets or targets[service]['gateway_url'].rstrip('/') != gateway.rstrip('/')
+    if any(service not in targets or targets[service].get('gateway_url', '').rstrip('/') != gateway.rstrip('/')
            or not deployed_receipt_matches(receipt, service, evidence['backend_versions'].get(service), targets[service])
            for service, receipt in deployment.items()):
         raise ValueError('Deployment versions do not match the common handoff gateway')
@@ -221,10 +282,37 @@ def acceptance_setup(config, options, args):
     return deployment
 
 
-def verify_deployment(deployment):
+def verify_deployment(deployment, *, config=None, evidence_directory=None):
     from backend_deploy import verify_published_release
 
-    return {service: verify_published_release(receipt) for service, receipt in deployment.items()}
+    verified = {}
+    current = None
+    for service, receipt in deployment.items():
+        target = receipt['target']
+        if 'project_release' not in target:
+            verified[service] = verify_published_release(receipt)
+            continue
+        from deploy_state import project_services, release_verification
+        from project_delivery import resolve_entry
+        from project_publication import verify_project_live
+
+        if config is None or evidence_directory is None:
+            raise ValueError('Project deployment requires an authorized live probe')
+        if current is None:
+            current = json.loads(CONFIG_PATH.read_text(encoding='utf-8-sig'))
+        policy = project_services(config)[service]['deployment']
+        live = project_services(current).get(service, {}).get('deployment', {})
+        if (not live.get('enabled') or policy['targets'].get(policy['target']) != target
+                or live.get('targets', {}).get(policy['target']) != target):
+            raise ValueError('Project deployment target authorization changed')
+        entry = resolve_entry(config, current, CONFIG_PATH.parent, 'backend_deploy', keys=(service,))
+        verification = release_verification(receipt)
+        verify_project_live(entry, target['project_release'], verification['image'], receipt['digest'],
+                            evidence_directory / 'project-backend-probes' / service,
+                            config_digest=receipt.get('config_digest'), platform=target.get('platform'),
+                            platform_digest=(receipt.get('publication') or {}).get('platform_digest'))
+        verified[service] = verification
+    return verified
 
 
 def port_open(host, port):
@@ -271,12 +359,35 @@ def get_port(url):
     return url.port or (443 if url.scheme == 'https' else 80)
 
 
+def project_e2e_executor(config, current):
+    key = 'project_delivery_e2e_executor'
+    executor = executor_command(config.get('runtime', {}), key)
+    if executor != current.get('runtime', {}).get(key):
+        raise ValueError('Project E2E requires the current authorized isolated startup executor')
+    return executor
+
+
+def project_runtime_environment(home=None):
+    allowed = {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TMP', 'TEMP', 'TMPDIR', 'LANG', 'LC_ALL',
+               'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'SYSTEMDRIVE'}
+    if home is None:
+        allowed.update(('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PLAYWRIGHT_BROWSERS_PATH'))
+    environment = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    if home is not None:
+        home.mkdir(exist_ok=True)
+        environment.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home))
+    return environment
+
+
 def prepare_frontend(config, options, startup_log):
     origin = urlsplit(options['baseUrl'])
     entry_port = get_port(origin)
-    formal = bool(options.get('startupWorkspace') or options.get('gatewayUrl'))
+    project = options.get('projectDelivery')
+    formal = bool(project or options.get('startupWorkspace') or options.get('gatewayUrl'))
     required = browser_config(config).get('preflight_startup_ports', [])
-    if options.get('automaticAttestation'):
+    if 'projectListeners' in options:
+        required = list(options['projectListeners'].values())
+    elif options.get('automaticAttestation'):
         required = []
     elif options.get('resources'):
         required = [get_port(urlsplit(row['url'])) for row in options['resources']]
@@ -291,8 +402,10 @@ def prepare_frontend(config, options, startup_log):
     if (not isinstance(startup_ports, list) or any(type(p) is not int or not 1 <= p <= 65535 for p in startup_ports)
             or not set(ready_ports).issubset(startup_ports)):
         raise ValueError('All frontend readiness ports must be in the configured startup ports')
-    ready_urls = [options['baseUrl'] + options['loginPath']]
-    if services:
+    ready_path = ((config.get('readiness_path') if project else None)
+                  or options.get('loginPath') or options.get('entryPath') or '/')
+    ready_urls = [options['baseUrl'] + relative_url(ready_path)]
+    if services or project:
         paths = config.get('startup_readiness_paths', {})
         host = f'[{origin.hostname}]' if ':' in origin.hostname else origin.hostname
         for port in ready_ports:
@@ -310,7 +423,7 @@ def prepare_frontend(config, options, startup_log):
 
     gateway = options.get('gatewayUrl')
     argv = command_args(config['start_command'])
-    if gateway:
+    if gateway and not project:
         gateway = deployment_gateway(gateway)
         if argv[-1].startswith('--gateway='):
             argv.pop()
@@ -323,7 +436,14 @@ def prepare_frontend(config, options, startup_log):
         configured_gateway = next((arg.split('=', 1)[1] for arg in argv if arg.startswith('--gateway=')), None)
     workspace = options.get('startupWorkspace', options['workspace'])
     environment = dict(os.environ)
-    environment['npm_config_cache'] = str(LOCAL_DIRECTORY / 'npm-cache')
+    witness_files = []
+    if project:
+        runtime_output = startup_log.parent / 'frontend-runtime'
+        runtime_output.mkdir()
+        environment = project_runtime_environment(runtime_output / 'frontend-runtime-home')
+        environment.update(config.get('startup_env', {}))
+        environment.update(TMP=str(runtime_output), TEMP=str(runtime_output), TMPDIR=str(runtime_output))
+    environment['npm_config_cache'] = str((runtime_output if project else LOCAL_DIRECTORY) / 'npm-cache')
     source_workspace = None
     if options.get('postMerge'):
         if options.get('mergedCheckouts'):
@@ -332,7 +452,9 @@ def prepare_frontend(config, options, startup_log):
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 return {'mode': 'start-failed', 'reason': 'merged-source-preparation', 'detail': str(error)}
             workspace = source_workspace
+    if options.get('postMerge') and 'projectListeners' not in options:
         witness = Path(__file__).with_name('agentlimb_resource_witness.cjs').resolve()
+        witness_files.append(str(witness))
         environment['NODE_OPTIONS'] = f'{environment.get("NODE_OPTIONS", "")} --require="{witness.as_posix()}"'.strip()
         witness_config = {'origin': options['baseUrl'], 'resources': options.get('resources', [])}
         if options.get('automaticAttestation'):
@@ -348,6 +470,25 @@ def prepare_frontend(config, options, startup_log):
         if gateway:
             witness_config['gatewayHash'] = options['gatewayHash']
         environment['ZENTAO_E2E_WITNESS'] = json.dumps(witness_config)
+
+    if project:
+        executor = options.get('projectExecutor')
+        if not executor:
+            raise ValueError('Project E2E requires an isolated startup executor')
+        manifest = startup_log.parent / 'project-startup.json'
+        source_root = Path(workspace).resolve(strict=True)
+        cwd = (source_root / options['projectRuntimeDirectory']).resolve(strict=True)
+        if not cwd.is_relative_to(source_root):
+            raise ValueError('Project startup must run inside the candidate source directory')
+        # The host writes this before any candidate process gets stage access.
+        with manifest.open('x', encoding='utf-8') as output:
+            json.dump({'version': 1, 'operation': 'frontend_e2e_start', 'argv': argv,
+                       'cwd': str(cwd), 'env': environment, 'source_root': str(source_root),
+                       'output': str(runtime_output), 'read_only': witness_files, 'ports': startup_ports,
+                       'gateway': gateway}, output)
+        argv = [*executor, '--request', str(manifest)]
+        workspace = startup_log.parent
+        environment = project_runtime_environment(startup_log.parent / 'startup-executor-home')
 
     with startup_log.open('wb') as output:
         try:
@@ -376,6 +517,11 @@ def prepare_frontend(config, options, startup_log):
                 return {'mode': 'start-failed', 'reason': 'start-command-exited', 'exit_code': exit_code, **launched}
         if (all(port_open(origin.hostname, port) for port in ready_ports)
                 and all(http_ready(url) for url in ready_urls)):
+            if (listeners := options.get('projectListeners')) is not None:
+                owners = verified_project_listeners(listeners, launched['pid'])
+                if not owners:
+                    return {'mode': 'start-failed', 'reason': 'candidate-listener-unverified', **launched}
+                launched['candidate_listeners'] = owners
             return {'mode': 'started', **launched}
         sleep(1)
     return {'mode': 'start-failed', 'reason': 'startup-timeout', **launched}
@@ -389,9 +535,16 @@ def launch_frontend(argv, workspace, output, start_options):
 def browser_result(options, args):
     script = 'playwright_e2e.cjs' if options.get('runner') == 'playwright' else 'agentlimb_e2e.cjs'
     command = ['node', str(Path(__file__).with_name(script))]
+    environment = None
+    if options.get('projectDelivery'):
+        # Playwright launches its own temporary Chrome profile. Keep host browser
+        # discovery paths, while withholding all publication environment values.
+        environment = project_runtime_environment()
     try:
         completed = subprocess.run(command, input=json.dumps(options).encode('utf-8'), capture_output=True,
-                                   timeout=None if args.scenario else 100, cwd=PROJECT_ROOT)
+                                   timeout=None if args.scenario else 100, cwd=PROJECT_ROOT, env=environment)
+        if options.get('projectDelivery') and completed.stderr:
+            sys.stderr.buffer.write(completed.stderr)
         report = completed.stdout.splitlines()[-1:]
         return json.loads(report[0]) if report else {'status': 'blocked', 'stage': 'browser-runner'}
     except subprocess.TimeoutExpired:
@@ -405,12 +558,21 @@ def run_browser(config, options, args, *, deployment=None):
         if frontend['mode'] == 'start-failed':
             return {'status': 'blocked', 'stage': 'frontend-startup', 'frontend': frontend}
     if deployment:
+        def probe_deployment():
+            from project_delivery import uses_project_publication
+
+            if uses_project_publication(config):
+                return verify_deployment(deployment, config=config, evidence_directory=args.startup_log.parent)
+            return verify_deployment(deployment)
+
         try:
-            backend = verify_deployment(deployment)
+            backend = probe_deployment()
         except (OSError, ValueError):
             return {'status': 'blocked', 'stage': 'backend-deployment', 'frontend': frontend,
                     'reason': 'backend-version-unverified'}
     result = browser_result(options, args)
+    if options.get('projectEntry'):
+        result.update(project_entry=options['projectEntry'], entry_path=options['entryPath'])
     if frontend is not None:
         result['frontend'] = frontend
     if options.get('candidateVersions') and result.get('status') in ('passed', 'failed'):
@@ -427,11 +589,17 @@ def run_browser(config, options, args, *, deployment=None):
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return {'status': 'blocked', 'stage': 'candidate-version', 'reason': 'candidate-changed-during-acceptance'}
         result['versions'] = versions
+        if (listeners := options.get('projectListeners')) is not None:
+            before = frontend.get('candidate_listeners', {})
+            after = verified_project_listeners(listeners, frontend['pid'])
+            if not project_resource_evidence(options, result, before, after):
+                return {'status': 'blocked', 'stage': 'candidate-version', 'reason': 'candidate-listener-changed'}
+            result['version_attestation'] = 'launch'
     if deployment:
         result['backend_deployment'] = backend
         if result.get('status') in ('passed', 'failed'):
             try:
-                verify_deployment(deployment)
+                probe_deployment()
             except (OSError, ValueError):
                 return {**result, 'status': 'blocked', 'stage': 'backend-deployment',
                         'reason': 'backend-version-changed-during-acceptance'}
@@ -457,9 +625,13 @@ def main():
     runner = 'agentlimb'
     try:
         config = read_config(args.marker)
-        runner = browser_runner(config['e2e'])
-        options = browser_options(config, args)
-        deployment = acceptance_setup(config, options, args) if args.scenario else {}
+        if uses_project_delivery(config):
+            runner = 'playwright'
+            config, options, deployment = project_browser_options(config, args)
+        else:
+            runner = browser_runner(config['e2e'])
+            options = browser_options(config, args)
+            deployment = acceptance_setup(config, options, args) if args.scenario else {}
         if args.candidate_workspace and not args.scenario:
             raise ValueError('Candidate workspace requires formal acceptance')
         if runner == 'agentlimb' and not Path(options['host']).is_file():

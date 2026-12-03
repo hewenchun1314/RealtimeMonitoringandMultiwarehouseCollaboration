@@ -172,3 +172,49 @@ class HeadlessMonitorTests(WorkflowFixture):
             self.assertEqual(first.result()['status'], 'started')
             self.assertEqual(dispatch_one(*args)['status'], 'already_started')
         self.assertEqual(calls, ['prepare', 'run', 'run'])
+
+    def test_unknown_dispatch_marker_does_not_create_item_directory(self):
+        self.scan('initial', [])
+        marker = 'HNF-' + '1' * 20
+        with patch('worker.resolve_cli') as resolve_cli:
+            self.assertEqual(dispatch_one(self.config, self.database, marker, 'unknown')['status'], 'stale_dispatch')
+        resolve_cli.assert_not_called()
+        self.assertFalse((self.database.parent / 'items' / marker).exists())
+
+    def test_registered_windows_special_or_escaping_marker_cannot_dispatch(self):
+        self.scan('initial', [])
+        self.scan('arrival', [self.row(2)])
+        request = self.reserve(2)
+        with patch('worker.resolve_cli') as resolve_cli:
+            for marker in ('NUL', 'com1', 'safe:stream', '../outside', 'with\\separator'):
+                with self.subTest(marker=marker):
+                    with closing(sqlite3.connect(self.database)) as conn, conn:
+                        conn.execute('UPDATE work_items SET marker=? WHERE item_id=?', (marker, '2'))
+                    with self.assertRaisesRegex(ValueError, 'Invalid item evidence directory'):
+                        dispatch_one(self.config, self.database, marker, request['request_id'])
+            resolve_cli.assert_not_called()
+        self.assertFalse((self.database.parent / 'items').exists())
+
+    def test_item_path_alias_cannot_access_another_items_directory(self):
+        from ledger import registered_item_directory
+
+        self.scan('initial', [self.row(2)])
+        with closing(sqlite3.connect(self.database)) as conn:
+            marker = conn.execute('SELECT marker FROM work_items WHERE item_id=?', ('2',)).fetchone()[0]
+        items = self.database.parent / 'items'
+        other = items / ('f' * 20)
+        other.mkdir(parents=True)
+        link = items / marker
+        try:
+            link.symlink_to(other, target_is_directory=True)
+        except OSError as error:
+            if os.name != 'nt':
+                self.skipTest(f'This host cannot create test symlinks ({error})')
+            subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                            'New-Item -ItemType Junction -Path $env:ZENTAO_TEST_JUNCTION '
+                            '-Target $env:ZENTAO_TEST_JUNCTION_TARGET | Out-Null'], check=True,
+                           env={**os.environ, 'ZENTAO_TEST_JUNCTION': str(link),
+                                'ZENTAO_TEST_JUNCTION_TARGET': str(other)})
+            self.addCleanup(link.rmdir)
+        with self.assertRaisesRegex(ValueError, 'Invalid item evidence directory'):
+            registered_item_directory(self.database, marker)

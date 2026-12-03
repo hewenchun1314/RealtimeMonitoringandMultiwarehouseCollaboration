@@ -336,7 +336,12 @@ class DevelopmentGitTests(unittest.TestCase):
         common = common_directory(source, self.attempt['deadline_at'])
         self.assertEqual(common_directory(linked, self.attempt['deadline_at']), common)
         old_id = '7' * 64
-        marker = 'HNF-' + '7' * 20
+        marker = '7' * 20
+        with closing(sqlite3.connect(self.d.database)) as conn, conn:
+            conn.execute('''INSERT INTO work_items
+                (instance,project_id,kind,item_id,title,assigned_to,source_status,eligible,observed_at,state,marker)
+                SELECT instance,project_id,kind,'77',title,assigned_to,source_status,0,observed_at,'completed',?
+                FROM work_items WHERE item_id='17' ''', (marker,))
         old = self.d.database.parent / 'items' / marker / 'development-git' / old_id / 'host-git-resume-1'
         old.mkdir(parents=True)
         path = runner.lock_path(self.d.database, common_directory(linked, self.attempt['deadline_at']))

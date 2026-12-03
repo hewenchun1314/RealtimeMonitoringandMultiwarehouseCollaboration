@@ -8,6 +8,7 @@ import sys
 import time
 
 from stage_runner import recover_job_stop, run_stage, utc_now, write_json
+from ledger import item_directory
 
 
 def deployment_action(action, marker, database, config_path, **parameters):
@@ -23,7 +24,10 @@ def image_tag(request):
 
 
 def service_key(service, request):
-    data = json.dumps([service, request['sha'], request['target']], sort_keys=True).encode('utf-8')
+    identity = [service, request['sha'], request['target']]
+    if 'project_entry' in request:
+        identity.append(request['expected_image_tag'])
+    data = json.dumps(identity, sort_keys=True).encode('utf-8')
     return sha256(data).hexdigest()[:24]
 
 
@@ -33,14 +37,21 @@ def observed_receipt(path, request):
     except (OSError, ValueError):
         return None
     if (isinstance(receipt, dict)
-            and all(receipt.get(key) == request[key] for key in ('service', 'sha', 'target'))):
+            and all(receipt.get(key) == request[key] for key in ('service', 'sha', 'target'))
+            and ('project_entry' not in request or receipt.get('image') == request['expected_image_tag'])):
         return receipt
     return None
 
 
 def attempt_location(database, marker, claim):
-    root = database.parent / 'items' / marker / f'round-{claim["run_round"]}' / 'backend' / 'deploy'
+    root = item_directory(database, marker) / f'round-{claim["run_round"]}' / 'backend' / 'deploy'
     return root, root / 'attempts' / claim['attempt_id'] / 'finish.json'
+
+
+def publication_fields(marker, database, config_path, claim):
+    return {'attempt_id': claim['attempt_id'], 'deadline_at': claim['deadline_at'],
+            'authority': {'marker': marker, 'database': str(Path(database).resolve()),
+                          'config_path': str(Path(config_path).resolve())}}
 
 
 def record_finish(action, checkpoint, deadline, result, *, timeout_summary='后端部署已到执行截止时间'):
@@ -56,9 +67,9 @@ def record_finish(action, checkpoint, deadline, result, *, timeout_summary='后�
     return response
 
 
-def wait_for_tag_locks(action, attempt_id, tags, deadline):
+def wait_for_tag_locks(action, attempt_id, tags, deadline, **fields):
     while utc_now() < deadline:
-        response = action('lock_tags', attempt_id=attempt_id, tags=tags)
+        response = action('lock_tags', attempt_id=attempt_id, tags=tags, **fields)
         if response['status'] != 'deployment_busy':
             return response
         remaining = (deadline - utc_now()).total_seconds()
@@ -192,15 +203,18 @@ def run_deployment(marker, database, config_path, project_root, *, recover=False
         result['summary'] = '本轮没有适用的后端部署目标'
         return record_finish(action, checkpoint, deadline, result)
 
-    write_json(checkpoint.with_name('batch.json'), {
-        'attempt_id': attempt_id, 'requests': requests, 'skipped': claim.get('skipped', []),
-        'gateway_url': claim.get('gateway_url'),
-    })
     try:
         tags = {service: image_tag(request) for service, request in sorted(requests.items())}
     except (OSError, TypeError, ValueError, RuntimeError):
         result.update(outcome='failed', summary='无法计算已合回版本的镜像标签', retryable=False)
         return record_finish(action, checkpoint, deadline, result)
+    requests = {service: ({**request, 'expected_image_tag': tags[service]}
+                         if 'project_entry' in request else request)
+                for service, request in requests.items()}
+    write_json(checkpoint.with_name('batch.json'), {
+        'attempt_id': attempt_id, 'requests': requests, 'skipped': claim.get('skipped', []),
+        'gateway_url': claim.get('gateway_url'),
+    })
     lock_response = wait_for_tag_locks(action, attempt_id, sorted(set(tags.values())), deadline)
     lock = lock_response['status']
     if lock == 'deployment_revoked':
@@ -219,6 +233,8 @@ def run_deployment(marker, database, config_path, project_root, *, recover=False
         journal = root / 'services' / key / 'receipt.json'
         journal.parent.mkdir(parents=True, exist_ok=True)
         request = {**approved, 'receipt_path': str(journal), 'expected_image_tag': tags[service]}
+        if 'project_entry' in request:
+            request.update(publication_fields(marker, database, config_path, claim))
         request_path = checkpoint.parent / f'{key}.request.json'
         write_json(request_path, request)
         command = [sys.executable, '-B', str(publisher), '--request', str(request_path)]

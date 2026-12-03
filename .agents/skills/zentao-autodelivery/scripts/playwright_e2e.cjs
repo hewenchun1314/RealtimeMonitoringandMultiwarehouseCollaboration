@@ -26,8 +26,12 @@ async function run(options) {
   }
   let chromium;
   try {
-    const projectRequire = createRequire(join(options.workspace, 'package.json'));
-    ({ chromium } = projectRequire('playwright'));
+    if (options.projectDelivery) {
+      ({ chromium } = require(options.playwrightModule || 'playwright'));
+    } else {
+      const projectRequire = createRequire(join(options.workspace, 'package.json'));
+      ({ chromium } = projectRequire('playwright'));
+    }
   } catch {
     throw new Blocked('playwright-install');
   }
@@ -36,22 +40,26 @@ async function run(options) {
     browserProcess = await chromium.launch({ channel: options.channel || undefined, headless: true, timeout: 20000 });
   } catch (error) {
     const stage = /missing dependencies|shared libraries/.test(error.message) ? 'browser-dependencies' : 'browser-launch';
+    if (options.projectDelivery) process.stderr.write(error.message + '\n');
     throw new Blocked(stage, options.channel || 'chromium');
   }
   try {
     const context = await browserProcess.newContext({ viewport: { width: 1440, height: 900 },
-      storageState: savedSession(options.authState) });
+      storageState: savedSession(options.authState), ...(options.projectDelivery ? { serviceWorkers: 'block' } : {}) });
     const page = await context.newPage();
     const requestFailures = new Map();
     const pendingRequests = new Set();
+    const resourceUrls = new Map();
+    const diagnosticPrefixes = options.diagnosticPrefixes || ['/tet/'];
+    const isDiagnostic = pathname => diagnosticPrefixes.some(prefix => pathname.startsWith(prefix));
     function recordRequest(url, problem) {
       const address = new URL(url);
-      if (address.pathname.startsWith('/tet/') && requestFailures.size < 12) {
+      if (isDiagnostic(address.pathname) && requestFailures.size < 12) {
         requestFailures.set(address.pathname, problem);
       }
     }
     page.on('request', request => {
-      if (new URL(request.url()).pathname.startsWith('/tet/')) pendingRequests.add(request);
+      if (isDiagnostic(new URL(request.url()).pathname)) pendingRequests.add(request);
     });
     page.on('requestfinished', request => pendingRequests.delete(request));
     page.on('requestfailed', request => {
@@ -60,6 +68,14 @@ async function run(options) {
     });
     page.on('response', response => {
       if (response.status() >= 400) recordRequest(response.url(), response.status());
+      if (options.projectListeners && response.status() >= 200 && response.status() < 300 &&
+          ['document', 'script', 'stylesheet'].includes(response.request().resourceType())) {
+        const url = new URL(response.url());
+        if (['http:', 'https:'].includes(url.protocol) && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+          const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+          if (Object.values(options.projectListeners).includes(port)) resourceUrls.set(port, url.href);
+        }
+      }
     });
     let tracing = false;
     async function locate(selector) {
@@ -70,6 +86,10 @@ async function run(options) {
       throw new Blocked('test-data', 'scenario-control');
     }
     const browser = {
+      observedProjectResources(listeners) {
+        const resources = Object.entries(listeners).map(([app, port]) => ({ app, url: resourceUrls.get(port) }));
+        return resources.every(({ url }) => url) ? resources : null;
+      },
       async evaluate(expression) {
         try {
           return await page.evaluate(expression);

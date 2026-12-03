@@ -8,6 +8,7 @@ import shutil
 import tempfile
 
 from branch_check import git
+from project_delivery import uses_project_delivery
 
 
 class RuntimeSourcesChanged(ValueError):
@@ -57,9 +58,15 @@ def merged_workspace(options, config, branches, versions):
             raise ValueError('Merged checkout must match the configured application and target branch')
         planned[checkout] = (application['branch'], sha)
 
-    # The default startup command also serves the installed sibling applications.
-    roots = {root, *planned}
-    for app in services or applications:
+    project = uses_project_delivery(config)
+    coordinator = config.get('runtime', {}).get('project_delivery_frontend')
+    # Legacy and coordinated startup can serve other local applications. A
+    # standalone Git application can also live beneath a non-Git workspace.
+    roots = set(planned)
+    if not project or (coordinator and (root / '.git').exists()):
+        roots.add(root)
+    used = services or (applications if not project or coordinator else {})
+    for app in used:
         application = applications[app]
         checkout = (root / application['repository']).resolve()
         if not checkout.is_relative_to(root):

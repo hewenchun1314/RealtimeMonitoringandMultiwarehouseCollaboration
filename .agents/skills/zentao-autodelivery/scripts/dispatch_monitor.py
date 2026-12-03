@@ -4,7 +4,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import subprocess
 import sys
@@ -12,8 +11,8 @@ import time
 from uuid import uuid4
 
 from claim import candidate
-from browser_profile import browser_config
-from ledger import item_identity, stamp, transaction
+from browser_profile import intake_browser_gate
+from ledger import item_directory, item_identity, stamp, transaction
 from material_sync_runner import run_git_preflight
 from portable_lock import file_lock
 from monitor_intake import verify_candidate
@@ -48,7 +47,7 @@ def reserve_queue(config, database, project_id, session):
             defer_candidate(database, row, '暂时无法复核原单，下轮重新读取')
             results.append({'status': 'detail_unverified', 'item': item, 'error': type(error).__name__})
             continue
-        if (detail['eligible'] and e2e.get('enabled', True) and browser_config(e2e).get('intake_gate')
+        if (detail['eligible'] and e2e.get('enabled', True) and intake_browser_gate(config)
                 and config['development'].get('allowed_requirement_types') != ['backend_only'] and not browser_checked):
             from worker import run_e2e_preflight
             browser = run_e2e_preflight(None)
@@ -102,14 +101,18 @@ def prepare_receipt(directory, key):
 def dispatch_one(config, database, marker, request_id):
     from worker import resolve_cli, run as run_worker
 
-    if not re.fullmatch(r'HNF-[0-9a-f]{20}', marker):
-        raise ValueError('Invalid work item marker')
-    directory = database.parent / 'items' / marker
+    def matching_request():
+        return next((row for row in active_items(config, database) if row['marker'] == marker
+                     and row['request_id'] == request_id), None)
+
+    item = matching_request()
+    if not item:
+        return {'status': 'stale_dispatch'}
+    directory = item_directory(database, item['marker'])
     with file_lock(directory / 'monitor.lock') as acquired:
         if not acquired:
             return {'status': 'worker_busy'}
-        item = next((r for r in active_items(config, database) if r['marker'] == marker and
-                     r['request_id'] == request_id), None)
+        item = matching_request()
         if not item:
             return {'status': 'stale_dispatch'}
 
@@ -152,7 +155,7 @@ def dispatch_one(config, database, marker, request_id):
 def schedule_workers(config, database):
     launched = []
     for item in active_items(config, database):
-        directory = database.parent / 'items' / item['marker']
+        directory = item_directory(database, item['marker'])
         with file_lock(directory / 'monitor.lock') as idle:
             if not idle:
                 continue

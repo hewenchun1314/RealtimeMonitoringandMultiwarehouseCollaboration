@@ -1,4 +1,5 @@
 import copy
+from hashlib import sha256
 import io
 import json
 import sqlite3
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from test_workflow import WorkflowFixture
+from ledger import encode
 
 try:
     import monitor_intake
@@ -68,6 +70,21 @@ class MonitorIntakeTests(WorkflowFixture):
         self.assertEqual(next(r for r in request['items'] if r['id'] == '2')['source'],
                          {'project_id': '0', 'product_id': '2'})
         self.assertTrue(proof['complete'])
+
+    def test_new_marker_is_unprefixed_and_a_rescan_preserves_historical_marker(self):
+        source = {'project_id': '0', 'product_id': '2'}
+        old = {**self.row(1, kind='bug'), 'source': source}
+        new = {**self.row(2, kind='bug'), 'source': source}
+        self.scan('initial', [old])
+        historical = 'HNF-' + '1' * 20
+        with closing(sqlite3.connect(self.database)) as conn, conn:
+            conn.execute('UPDATE work_items SET marker=? WHERE item_id=?', (historical, '1'))
+        self.scan('arrival', [old, new])
+        self.scan('repeat', [old, new])
+        expected = sha256(encode(('http://localhost:8088', '1', 'bug', '2')).encode()).hexdigest()[:20]
+        with closing(sqlite3.connect(self.database)) as conn:
+            self.assertEqual(conn.execute('SELECT item_id,marker FROM work_items ORDER BY item_id').fetchall(),
+                             [('1', historical), ('2', expected)])
 
     def test_product_matching_another_project_and_stories_are_included(self):
         self.lists['/products/2/bugs'][0]['project'] = 8

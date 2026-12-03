@@ -1,14 +1,16 @@
 """SQLite persistence and shared input contracts for the two workflow commands."""
 
 import json
+import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from delivery_scope import project_mode, route_stages
 from deploy_state import (DEPLOY_STAGE, FRONTEND_DEPLOY_STAGE, GIT_PUSH_STAGES, validate_configured_targets,
                           validate_frontend_release)
+from project_delivery import executor_command, uses_project_delivery, validate_project_delivery
 from task_evidence import EVIDENCE_SCHEMA
 
 STAGES = ('material_check', 'design', 'plan', 'branch_check', 'coding', 'unit_test', 'code_review', 'e2e', 'integration')
@@ -155,6 +157,31 @@ def item_identity(row):
     return dict(zip(ITEM_FIELDS, (row['instance'], row['project_id'], row['kind'], row['item_id'])))
 
 
+def item_directory(database, stored_marker):
+    """Use the exact registered marker as a single canonical item directory name."""
+    if (not isinstance(stored_marker, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', stored_marker)
+            or re.fullmatch(r'(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])', stored_marker)):
+        raise ValueError('Invalid item evidence directory name')
+    items = database.parent.resolve() / 'items'
+    directory = items / stored_marker
+    try:
+        resolved = directory.resolve()
+        if items.resolve() != items or resolved != directory or resolved.name != stored_marker:
+            raise ValueError('Invalid item evidence directory')
+    except (OSError, RuntimeError) as error:
+        raise ValueError('Invalid item evidence directory') from error
+    return directory
+
+
+def registered_item_directory(database, marker):
+    """Look up the exact persisted marker before inspecting any item path."""
+    if not isinstance(marker, str) or not database.is_file():
+        return None
+    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as conn:
+        row = conn.execute('SELECT marker FROM work_items WHERE marker=?', (marker,)).fetchone()
+    return item_directory(database, row[0]) if row else None
+
+
 def stamp(value):
     return value.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
@@ -271,12 +298,16 @@ def validate_config(config):
         raise ValueError('monitor.interval_minutes must be a positive integer')
     if type(monitor.get('enabled')) is not bool:
         raise ValueError('monitor.enabled must be a boolean')
+    runtime = require_mapping(config.get('runtime', {}), 'runtime')
+    validate_project_delivery(config)
     e2e = require_mapping(config.get('e2e', {}), 'e2e')
     if type(e2e.get('enabled', True)) is not bool:
         raise ValueError('e2e.enabled must be a boolean')
     if type(e2e.get('after_integration', False)) is not bool:
         raise ValueError('e2e.after_integration must be a boolean')
-    if e2e.get('after_integration') and e2e.get('enabled', True):
+    if uses_project_delivery(config) and type(e2e.get('intake_gate', False)) is not bool:
+        raise ValueError('e2e.intake_gate must be a boolean')
+    if not uses_project_delivery(config) and e2e.get('after_integration') and e2e.get('enabled', True):
         ports = e2e.get('startup_ports')
         if (not isinstance(ports, list) or not ports
                 or any(type(port) is not int or not 1 <= port <= 65535 for port in ports)
@@ -289,7 +320,7 @@ def validate_config(config):
         browser = require_mapping(e2e.get(runner), f'e2e.{runner}')
         if type(browser.get('intake_gate', False)) is not bool:
             raise ValueError(f'e2e.{runner}.intake_gate must be a boolean')
-    if 'agentlimb' in e2e:
+    if not uses_project_delivery(config) and 'agentlimb' in e2e:
         browser = require_mapping(e2e['agentlimb'], 'e2e.agentlimb')
         require_text(browser.get('browser'), 'e2e.agentlimb.browser')
         if type(browser.get('intake_gate', False)) is not bool:
@@ -301,6 +332,10 @@ def validate_config(config):
         raise ValueError('development.max_retries_per_step must be an integer from zero to three')
     timeouts = require_mapping(development.get('step_timeout_minutes'), 'development.step_timeout_minutes')
     mode = project_mode(development)
+    if uses_project_delivery(config) and mode != 'backend_only' and e2e.get('enabled', True):
+        if e2e.get('after_integration') is not True:
+            raise ValueError('Project E2E requires e2e.after_integration set to true')
+        executor_command(runtime, 'project_delivery_e2e_executor')
     if mode != 'frontend_only' or config.get('backend_dependencies'):
         validate_backend(config, development)
     validate_backend_dependencies(config, development)
@@ -324,7 +359,6 @@ def validate_config(config):
     for stage in required | set(timeouts):
         if type(timeouts.get(stage)) is not int or not 1 <= timeouts[stage] <= 1440:
             raise ValueError(f'development.step_timeout_minutes.{stage} must be an integer from one to 1440')
-    runtime = require_mapping(config.get('runtime', {}), 'runtime')
     require_strings(runtime.get('worker_cache_paths', []), 'runtime.worker_cache_paths')
     require_strings(runtime.get('worker_git_write_repositories', []), 'runtime.worker_git_write_repositories')
     for target in runtime.get('worker_git_write_repositories', []):

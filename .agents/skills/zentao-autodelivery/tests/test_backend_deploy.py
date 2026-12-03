@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -20,6 +21,29 @@ PLATFORM_DIGEST = 'sha256:' + 'd' * 64
 
 
 class BackendDeployTests(unittest.TestCase):
+    def test_project_publisher_hands_verified_archive_to_entry_without_host_docker(self):
+        request = {**self.request, 'project_entry': {'sha': 'd' * 40}, 'project_push_entry': {},
+                   'project_deploy_entry': {}, 'project_target': {'id': 'project-target'}}
+        request['expected_image_tag'] = deploy.image_tag(request)
+        callback_dir = self.root / 'build'
+        archive = self.root / 'verified.tar'
+        digest = 'sha256:' + 'c' * 64
+
+        def execute(*args, **kwargs):
+            self.assertEqual(kwargs['build'](callback_dir), (archive, digest))
+            return {'status': 'deployed'}
+
+        release = Mock(side_effect=execute)
+        module = SimpleNamespace(run_publication=release)
+        with (patch.dict(sys.modules, {'project_publication': module}),
+              patch('backend_deploy.backend_project_archive', return_value=(archive, digest)) as build,
+              patch('backend_deploy.Kubernetes', side_effect=AssertionError('legacy target')),
+              patch('backend_deploy.command', side_effect=AssertionError('unexpected host command')),
+              patch('backend_deploy.remote_image', side_effect=AssertionError('legacy registry read'))):
+            self.assertEqual(deploy.publish(request), {'status': 'deployed'})
+        build.assert_called_once_with(request, request['expected_image_tag'], callback_dir)
+        self.assertEqual(release.call_args.kwargs['facts']['target'], request['target'])
+
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -42,6 +66,15 @@ class BackendDeployTests(unittest.TestCase):
         with patch.object(deploy, 'command', return_value=Mock(stdout='237\n', returncode=0)) as command:
             self.assertEqual(deploy.image_tag(self.request), IMAGE)
         self.assertEqual(command.call_args.args[-2:], ('--count', SHA))
+
+    def test_agents_tag_does_not_read_legacy_version_file(self):
+        (self.root / 'publish-version.txt').unlink()
+        request = {**self.request, 'project_entry': {'sha': 'd' * 40},
+                   'build_dependencies': {'runtime': 'c' * 40}}
+        tag = deploy.image_tag(request)
+        self.assertRegex(tag, r'^registry\.example:6443/internalrd/smart-geo-srv:zt-[0-9a-f]{32}$')
+        self.assertEqual(deploy.image_tag({**request, 'attempt_id': 'retry'}), tag)
+        self.assertNotEqual(deploy.image_tag({**request, 'build_dependencies': {'runtime': 'b' * 40}}), tag)
 
     def test_project_version_file_and_key_control_image_tag(self):
         (self.root / 'release-versions.txt').write_text('runtime=2\n', encoding='utf-8')

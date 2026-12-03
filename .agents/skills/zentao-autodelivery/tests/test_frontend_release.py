@@ -6,20 +6,91 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from delivery_scope import route_stages
 from deploy_control import deployment_action
+from deploy_state import validate_frontend_release
 from frontend_release import DeploymentError, build_archive, publish, read_remote, release_base, tag_for
 from ledger import Ledger, encode, transaction
 from execution import attempt_start
-from frontend_release_runner import run_frontend_release
+from frontend_release_runner import prepare_project_release, run_frontend_release
 from worker import dispatch_work_item
 
 
 class FrontendRouteTests(unittest.TestCase):
+    def test_project_overlay_reads_baseline_through_the_project_entry(self):
+        repository = 'registry.example/project/web'
+        request = {'settings': {'image_repository': repository, 'platform': 'linux/amd64',
+                                'base_image': repository + '@sha256:' + 'a' * 64,
+                                'base_image_source': 'deployment'},
+                   'project_entry': {'sha': 'c' * 40}, 'project_push_entry': {}, 'project_deploy_entry': {},
+                   'applications': {'app': {'path': '.', 'sha': 'a' * 40}}}
+        baseline = {'resolved_base_image': repository + '@sha256:' + 'd' * 64,
+                    'expected_previous_image': repository + ':previous'}
+        read = Mock(return_value=baseline)
+        module = SimpleNamespace(read_project_baseline=read)
+        with (tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {'project_publication': module}),
+              patch('frontend_release_runner.read_overlay_base', side_effect=AssertionError('legacy probe'))):
+            prepared = prepare_project_release(request, Path(directory))
+            repeated = prepare_project_release(request, Path(directory))
+        read.assert_called_once_with(request)
+        self.assertEqual(prepared, repeated)
+        self.assertEqual(prepared['resolved_base_image'], baseline['resolved_base_image'])
+
+    def test_project_publisher_uses_release_entries_without_builtin_network_calls(self):
+        sha = 'a' * 40
+        request = {'settings': {'image_repository': 'registry.example/project/web', 'platform': 'linux/amd64'},
+                   'applications': {'web': {'path': '.', 'sha': sha, 'branch': 'main', 'repository': 'web'}},
+                   'project_entry': {'sha': 'b' * 40}, 'project_push_entry': {}, 'project_deploy_entry': {},
+                   'project_target': {'id': 'project-target'}, 'attempt_id': 'attempt'}
+        request['expected_image_tag'] = tag_for(request)
+        release = Mock(return_value={'status': 'published'})
+        module = SimpleNamespace(run_publication=release)
+        with (tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {'project_publication': module}),
+              patch('frontend_release.synchronize_branch', return_value=sha),
+              patch('frontend_release.Kubernetes', side_effect=AssertionError('legacy target')),
+              patch('frontend_release.current_image', side_effect=AssertionError('legacy target read')),
+              patch('frontend_release.remote_image', side_effect=AssertionError('legacy registry read'))):
+            journal = Path(directory) / 'receipt.json'
+            self.assertEqual(publish(request, journal), {'status': 'published'})
+        self.assertEqual(release.call_args.args, (request, journal))
+        self.assertEqual(release.call_args.kwargs['versions'], {'web': sha})
+        self.assertEqual(release.call_args.kwargs['facts']['remote_versions'], {'web': sha})
+
+    def test_project_publisher_honors_image_reuse_mode(self):
+        sha = 'a' * 40
+        request = {'settings': {'image_repository': 'registry.example/project/web', 'platform': 'linux/amd64',
+                                'image_mode': 'reuse'},
+                   'applications': {'web': {'path': '.', 'sha': sha, 'branch': 'main', 'repository': 'web'}},
+                   'project_entry': {'sha': 'b' * 40}, 'project_push_entry': {}, 'attempt_id': 'attempt'}
+        request['expected_image_tag'] = tag_for(request)
+
+        def missing_image(*args, **kwargs):
+            return kwargs['build'](Path('.'))
+
+        module = SimpleNamespace(run_publication=missing_image)
+        with (patch.dict(sys.modules, {'project_publication': module}),
+              patch('frontend_release.synchronize_branch', return_value=sha),
+              patch('frontend_release.project_frontend_archive', side_effect=AssertionError('unexpected build')),
+              self.assertRaisesRegex(DeploymentError, '复用模式')):
+            publish(request, Path('unused.json'))
+
+    def test_agents_release_config_and_tag_allow_full_image_without_legacy_fields(self):
+        settings = {'enabled': True, 'image_repository': 'registry.example/team/web', 'platform': 'linux/amd64'}
+        validate_frontend_release({'runtime': {'project_delivery_mode': 'agents_v1'},
+                                   'development': {'frontend_bundle': {'deployment': settings}}})
+        request = {'settings': settings, 'project_entry': {'sha': 'c' * 40},
+                   'applications': {'web': {'sha': 'a' * 40, 'path': '.'}}}
+        tag = tag_for(request)
+        self.assertRegex(tag, r'^registry\.example/team/web:zt-[0-9a-f]{32}$')
+        self.assertEqual(tag_for({**request, 'attempt_id': 'retry'}), tag)
+        self.assertNotEqual(tag_for({**request, 'project_entry': {'sha': 'd' * 40}}), tag)
+        revised_runtime = {**request, 'project_entry': {'sha': 'c' * 40, 'executor': ['isolated-builder', 'v2']}}
+        self.assertNotEqual(tag_for(revised_runtime), tag)
+
     def test_project_release_profile_controls_image_tag(self):
         request = {
             'marker': 'fixture',
@@ -32,6 +103,23 @@ class FrontendRouteTests(unittest.TestCase):
             },
         }
         self.assertTrue(tag_for(request).endswith('-another-project'))
+
+    def test_rollout_overlay_captures_actual_immutable_base_once_for_retries(self):
+        repository = 'registry.example/project/web'
+        probe = repository + '@sha256:' + 'b' * 64
+        actual = repository + '@sha256:' + 'd' * 64
+        request = {'settings': {'image_repository': repository, 'platform': 'linux/amd64',
+                                'base_image': probe, 'base_image_source': 'deployment'},
+                   'project_entry': {'sha': 'c' * 40}, 'applications': {'app': {'path': '.', 'sha': 'a' * 40}}}
+        baseline = {'resolved_base_image': actual, 'expected_previous_image': repository + ':prior'}
+        with tempfile.TemporaryDirectory() as directory, patch('frontend_release_runner.read_overlay_base',
+                                                                return_value=baseline) as read:
+            prepared = prepare_project_release(request, Path(directory))
+            retry = prepare_project_release({**request, 'attempt_id': 'retry'}, Path(directory))
+            read.assert_called_once_with(request)
+        self.assertEqual(prepared['resolved_base_image'], actual)
+        self.assertEqual(prepared['expected_image_tag'], retry['expected_image_tag'])
+        self.assertNotEqual(prepared['expected_image_tag'], tag_for(request))
 
     def test_build_uses_the_same_project_files_as_preflight(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,6 +241,29 @@ class FrontendPublisherTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.journal = Path(directory.name) / 'receipt.json'
         self.events = []
+
+    def test_project_image_rechecks_authority_and_skips_legacy_toolchain(self):
+        request = {'settings': {'image_repository': self.request['settings']['image_repository'],
+                                'platform': 'linux/amd64'}, 'attempt_id': 'attempt',
+                   'project_entry': {'sha': 'e' * 40}, 'git_push_verified': True,
+                   'applications': {'web': {'repository': 'root', 'path': '.',
+                                             'branch': 'main', 'sha': 'a' * 40}}}
+        request['expected_image_tag'] = tag_for(request)
+        def docker(*args):
+            self.events.append(args[1])
+            return SimpleNamespace(stdout=self.config_digest + ' linux/amd64')
+
+        with (patch('frontend_release.project_frontend_archive', return_value=(Path('image.tar'), self.config_digest)),
+              patch('frontend_release.verify_toolchain') as legacy,
+              patch('frontend_release.synchronize_branch', return_value='a' * 40) as source,
+              patch('frontend_release.remote_image', return_value=None),
+              patch('frontend_release.command', side_effect=docker),
+              patch('frontend_release.authorize_publish', side_effect=[None, ValueError('publication revoked')])):
+            with self.assertRaisesRegex(ValueError, 'publication revoked'):
+                publish(request, self.journal)
+        legacy.assert_not_called()
+        self.assertEqual(source.call_args.kwargs, {'allow_push': False})
+        self.assertNotIn('push', self.events)
 
     def test_push_then_build_and_retry_from_registry(self):
         observed = {'digest': self.digest, 'config_digest': self.config_digest}
@@ -313,13 +424,13 @@ class FrontendLedgerTests(unittest.TestCase):
         self.config_path.write_text(encode(self.config), encoding='utf-8')
         self.sha = 'a' * 40
 
-    def setup_item(self, seq, *, validated=True, post_merge=False):
+    def setup_item(self, seq, *, validated=True, post_merge=False, application='shell-hub'):
         marker = f'fixture-{seq}'
         stages = route_stages('frontend_only', frontend_deploy_enabled=True, post_merge_e2e=post_merge)
         route = {'scope': 'frontend_only', 'source': 'config', 'tasks': {'backend': [], 'frontend': []},
                  'e2e_enabled': True, 'blockers': [], 'stages': stages, 'post_merge_e2e': post_merge}
-        before = {'split': {}, 'frontend.plan': {'applications': ['shell-hub']},
-                  'frontend.integration': {'merged_versions': {'shell-hub': self.sha}}}
+        before = {'split': {}, 'frontend.plan': {'applications': [application]},
+                  'frontend.integration': {'merged_versions': {application: self.sha}}}
         with transaction(self.database) as conn:
             conn.execute("""INSERT INTO work_items(seq,instance,project_id,kind,item_id,title,assigned_to,
                          source_status,eligible,observed_at,state,marker,config_snapshot,chat_id,request_id,stage)
@@ -335,7 +446,7 @@ class FrontendLedgerTests(unittest.TestCase):
                     result['route'] = route
                 failed = stage == 'frontend.e2e' and not validated
                 if stage == 'frontend.e2e' and post_merge:
-                    result['release_versions'] = {'shell-hub': self.sha}
+                    result['release_versions'] = {application: self.sha}
                 conn.execute("""INSERT INTO attempts(attempt_id,item_seq,run_round,stage,retry_number,
                              started_at,ended_at,outcome,result,phase,phase_started_at)
                              VALUES(?,?,1,?,0,'','',?,?,'verify','')""",
@@ -344,6 +455,98 @@ class FrontendLedgerTests(unittest.TestCase):
 
     def action(self, operation, marker, **kwargs):
         return deployment_action(operation, marker, self.database, self.config_path, **kwargs)
+
+    def register_standalone_repository(self, entries):
+        repository = self.root / 'frontend'
+        repository.mkdir()
+        git = ['git', '-C', str(repository)]
+        options = {'capture_output': True, 'check': True}
+        subprocess.run([*git, 'init', '-b', 'main'], **options)
+        declaration = {kind: ['python', 'image.py'] for kind in entries}
+        (repository / 'AGENTS.md').write_text(f'```zentao-delivery\n{json.dumps(declaration)}\n```\n', encoding='utf-8')
+        (repository / 'image.py').write_text('# fixture script\n', encoding='utf-8')
+        subprocess.run([*git, 'add', '.'], **options)
+        subprocess.run([*git, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+                        'commit', '-m', 'fixture'], **options)
+        self.sha = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+        self.config['runtime'].update(project_delivery_mode='agents_v1', project_delivery_executor=[sys.executable],
+                                      project_delivery_e2e_executor=[sys.executable, 'fixture-e2e'],
+                                      project_delivery_sources={'frontend:web': self.sha})
+        self.config['workspaces']['frontend'] = '../frontend'
+        bundle = self.config['development']['frontend_bundle']
+        bundle['applications'] = {'web': {'branch': 'main', 'repository': '.'}}
+        bundle['deployment'].pop('base_image')
+
+    def test_runner_accepts_standalone_project_receipt_without_base_or_legacy_profile(self):
+        from stage_runner import write_json
+
+        self.register_standalone_repository(('frontend_image',))
+        self.config_path.write_text(encode(self.config), encoding='utf-8')
+        marker = self.setup_item(1, application='web')
+
+        def publish_fixture(attempt_id, phase, deadline, cwd, output, prompt, argv, **_):
+            request = json.loads(Path(argv[-3]).read_text(encoding='utf-8'))
+            tag = request['expected_image_tag']
+            self.assertEqual(self.action('authorize_publish', marker, attempt_id=attempt_id, image=tag)['status'],
+                             'deployment_authorized')
+            self.assertEqual(request['applications']['web']['path'], '.')
+            write_json(Path(argv[-1]), {'status': 'published', 'image': tag, 'versions': {'web': self.sha},
+                                      'remote_versions': {'web': self.sha}, 'base_image': None,
+                                      'digest': FrontendPublisherTests.digest,
+                                      'config_digest': FrontendPublisherTests.config_digest})
+            return {'attempt_id': attempt_id, 'phase': phase, 'outcome': 'success', 'stop_confirmed': True,
+                    'stop_evidence': {'owned_processes_active_after_stop': 0}}
+
+        with patch('frontend_release_runner.run_stage', side_effect=publish_fixture) as launch:
+            result = run_frontend_release(marker, self.database, self.config_path, self.root)
+        launch.assert_called_once()
+        self.assertEqual((result['status'], result['outcome']), ('attempt_finished', 'success'), result)
+
+    def test_runner_exchanges_project_push_and_deployment_receipts_with_real_ledger(self):
+        self.register_standalone_repository(('frontend_image', 'frontend_image_push', 'frontend_deploy'))
+        self.config['runtime'].update(project_release_mode='project',
+                                      project_publish_executor=[sys.executable, 'fixture-push'],
+                                      project_deploy_executor=[sys.executable, 'fixture-deploy'])
+        self.config['development']['backend_bundle']['services']['smart-geo']['deployment']['enabled'] = False
+        release = self.config['development']['frontend_bundle']['deployment']
+        release['project_release'] = {'id': 'fixture/gitops/app'}
+        self.config_path.write_text(encode(self.config), encoding='utf-8')
+        marker = self.setup_item(1, application='web')
+        actions = []
+        config_digest = FrontendPublisherTests.config_digest
+        digest = FrontendPublisherTests.digest
+
+        def provider(entry, payload, output, **kwargs):
+            action, operation = payload['action'], payload['operation']
+            previously_applied = (operation, 'apply') in actions
+            actions.append((operation, action))
+            state = 'ready' if action == 'apply' or previously_applied else 'absent'
+            return {'operation_id': payload['operation_id'], 'target_id': payload['target']['id'],
+                    'image': payload['image'], 'state': state, 'digest': digest, 'config_digest': config_digest,
+                    'evidence': {'synced': True}}
+
+        def create_archive(request, folder, image, evidence):
+            archive = folder / 'verified-image.tar'
+            archive.write_bytes(b'verified input from the image builder fixture')
+            return archive, config_digest
+
+        def launch(attempt_id, phase, deadline, cwd, output, prompt, argv, **kwargs):
+            request = json.loads(Path(argv[-3]).read_text(encoding='utf-8'))
+            receipt = publish(request, Path(argv[-1]))
+            self.assertEqual(receipt['deployment']['target_id'], 'fixture/gitops/app')
+            return {'attempt_id': attempt_id, 'phase': phase, 'outcome': 'success', 'stop_confirmed': True,
+                    'stop_evidence': {'owned_processes_active_after_stop': 0}}
+
+        with (patch('frontend_release_runner.run_stage', side_effect=launch),
+              patch('frontend_release.synchronize_branch', return_value=self.sha),
+              patch('frontend_release.project_frontend_archive', side_effect=create_archive),
+              patch('frontend_release.remote_image', side_effect=AssertionError('legacy registry read')),
+              patch('frontend_release.Kubernetes', side_effect=AssertionError('legacy cluster operation')),
+              patch('project_publication.execute_entry', side_effect=provider)):
+            result = run_frontend_release(marker, self.database, self.config_path, self.root)
+        self.assertEqual((result['status'], result['outcome']), ('attempt_finished', 'success'), result)
+        self.assertEqual(actions, [(operation, action) for operation in ('frontend_image_push', 'frontend_deploy')
+                                   for action in ('probe', 'apply', 'probe')])
 
     def test_claim_filters_failed_e2e_and_blocks_direct_agent_attempt(self):
         marker = self.setup_item(1, validated=False)

@@ -105,8 +105,8 @@ class OriginalWritebackTests(unittest.TestCase):
         secret.write_text(encode({'base_url': self.base, 'username': 'bot', 'password': 'dummy'}))
         self.enterContext(patch('task_remote.CREDENTIAL_PATH', secret))
 
-    def insert(self, kind):
-        marker = 'work-' + kind
+    def insert(self, kind, marker=None):
+        marker = marker or 'work-' + kind
         with transaction(self.database) as conn:
             conn.execute("INSERT OR IGNORE INTO scans VALUES(?,'1','Queue','scan','2026')", (self.base,))
             seq = conn.execute('''INSERT INTO work_items(instance,project_id,kind,item_id,title,assigned_to,
@@ -122,8 +122,8 @@ class OriginalWritebackTests(unittest.TestCase):
                          (marker + '/1/blockers', seq, encode({'path': 'blockers.md'})))
 
     def test_story_and_bug_write_back_once_including_when_post_disconnects(self):
-        for kind in ('story', 'bug'):
-            self.insert(kind)
+        self.insert('story', 'HNF-' + '1' * 20)
+        self.insert('bug', '2' * 20)
         report = drain_writebacks(self.config, self.database)
         self.assertEqual(report['processed'], {'writeback_confirmed': 4}, report)
         self.assertEqual(drain_writebacks(self.config, self.database)['status'], 'idle')

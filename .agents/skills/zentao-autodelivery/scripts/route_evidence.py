@@ -7,10 +7,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from branch_check import git, planned_applications
-from browser_profile import browser_runner
+from browser_profile import receipt_runner
 from deploy_state import (COMMIT, DEPLOY_STAGE, DIGEST, FRONTEND_DEPLOY_STAGE, GIT_PUSH_STAGES, TAG, frontend_toolchain,
                           configured_targets, deployed_receipt_matches, frontend_release_config,
-                          rollout_matches, release_verification)
+                          project_publication_matches, rollout_matches, release_verification, target_key)
+from ledger import item_directory
+from project_delivery import uses_project_publication
 from route_execution import (blocked_tasks, contract_revision_pending, get_split, handoff_tasks,
                              read_history, repository_plan, snapshot, stage_evidence)
 from task_evidence import verified_task_merge
@@ -30,19 +32,46 @@ def frontend_evidence_root(store, config_directory, marker):
     if store is not None:
         filename = store.conn.execute('PRAGMA database_list').fetchone()[2]
         if filename:
-            return Path(filename).resolve().parent / 'items' / marker
-    return (config_directory.parent / '.local' / 'zentao-delivery-v2' / 'items' / marker).resolve()
+            return item_directory(Path(filename), marker)
+    database = config_directory.parent / '.local' / 'zentao-delivery-v2' / 'workflow.sqlite3'
+    return item_directory(database, marker)
+
+
+def project_e2e_receipt_matches(receipt, folder, marker, attempt_id, expected):
+    stage_directory = folder / 'host-run' / attempt_id / 'e2e-host'
+    stage_receipt = stage_directory / 'result.json'
+    stdout = stage_directory / 'stdout.log'
+    try:
+        if any(path.resolve(strict=True) != path for path in (stage_receipt, stdout)):
+            return False
+        proof = json.loads(stage_receipt.read_text(encoding='utf-8-sig'))
+        observed = json.loads(stdout.read_text(encoding='utf-8-sig'))
+        host = receipt['host_run']
+        fields = ('receipt_path', 'outcome', 'stop_confirmed', 'stop_evidence')
+        results = ('runner', 'marker', 'attempt_id', 'status', 'stage', 'versions', 'scenario_cases',
+                   'candidate_resources', 'version_attestation', 'project_entry', 'entry_path')
+        return (proof['attempt_id'] == attempt_id and proof['phase'] == 'e2e-host'
+                and proof['receipt_path'] == str(stage_receipt) and proof['stdout_path'] == str(stdout)
+                and proof['outcome'] == ('success' if expected == 'passed' else 'failed')
+                and all(host[key] == proof[key] for key in fields)
+                and observed['marker'] == marker and observed['attempt_id'] == attempt_id
+                and observed['status'] == expected
+                and all(observed[key] == receipt[key] for key in results))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def agentlimb_receipt_error(store, item, attempt_id, evidence, expected, config_directory):
-    runner = browser_runner(snapshot(item).get('e2e', {})) if 'config_snapshot' in item.keys() else 'agentlimb'
+    config = snapshot(item) if 'config_snapshot' in item.keys() else {}
+    project_delivery = config.get('runtime', {}).get('project_delivery_mode') == 'agents_v1'
+    runner = receipt_runner(config)
     key = 'browser_receipt' if runner == 'playwright' else 'agentlimb_receipt'
     path = evidence.get(key) if isinstance(evidence, dict) else None
     if not nonblank(path) or not config_directory:
         return 'Provide the browser JSON receipt for this attempt'
     project = config_directory.parent
-    root = frontend_evidence_root(store, config_directory, item['marker'])
     try:
+        root = frontend_evidence_root(store, config_directory, item['marker'])
         receipt_path = (project / path).resolve(strict=True)
         if not receipt_path.is_relative_to(root):
             return 'AgentLimb receipt must be inside the current work-item evidence directory'
@@ -59,14 +88,16 @@ def agentlimb_receipt_error(store, item, attempt_id, evidence, expected, config_
                 or not isinstance(stop, dict) or type(stop.get('owned_processes_active_after_stop')) is not int
                 or stop['owned_processes_active_after_stop'] != 0):
             return 'Provide the verified host receipt with tested process cleanup for this E2E attempt'
+        if project_delivery and not project_e2e_receipt_matches(receipt, expected_path.parent,
+                                                                item['marker'], attempt_id, expected):
+            return 'Project E2E receipt must match the current supervised browser result'
     if (not isinstance(receipt, dict) or receipt.get('runner') != runner or receipt.get('marker') != item['marker']
             or receipt.get('attempt_id') != attempt_id or receipt.get('status') != expected
             or receipt.get('stage') != 'acceptance' or not commit_map(versions) or receipt.get('versions') != versions):
         return 'AgentLimb receipt must match the active attempt, candidate versions and result'
     resources = receipt.get('candidate_resources')
     post_merge = (route or {}).get('post_merge_e2e')
-    automatic = (post_merge and 'config_snapshot' in item.keys()
-                 and snapshot(item).get('e2e_attestation') == 'launch')
+    automatic = post_merge and (config.get('e2e_attestation') == 'launch' or project_delivery)
     if (not (automatic or receipt.get('checks')) or not isinstance(resources, list) or not resources
             or any(not isinstance(row, dict) or not nonblank(row.get('app')) for row in resources)
             or {row['app'] for row in resources} != versions.keys()):
@@ -112,7 +143,7 @@ def host_e2e_blocker_error(item, attempt_id, evidence, config_directory, outcome
     folder = frontend_evidence_root(store, config_directory, item['marker']) / 'frontend'
     folder = folder / f'e2e-{attempt_id}'
     request = folder / 'host-request.json'
-    runner = browser_runner(snapshot(item).get('e2e', {})) if 'config_snapshot' in item.keys() else 'agentlimb'
+    runner = receipt_runner(snapshot(item)) if 'config_snapshot' in item.keys() else 'agentlimb'
     receipt_path = folder / (runner + '.json')
     try:
         if not request.is_file() and not (folder / 'host-run').exists() and not receipt_path.is_file():
@@ -443,18 +474,17 @@ def handoff_error(store, item, evidence):
         else:
             receipts = partial_deployment
         if receipts:
-            gateways = {receipt['target']['gateway_url'].rstrip('/') for receipt in receipts.values()}
+            gateways = {receipt['target'].get('gateway_url', '').rstrip('/') for receipt in receipts.values()}
             gateway = evidence.get('gateway_url')
-            if (evidence.get('deployment') != receipts or not isinstance(gateway, str)
+            if (evidence.get('deployment') != receipts or not nonblank(gateway)
                     or gateways != {gateway.rstrip('/')}):
                 return 'Handoff must carry the verified deployment receipts and a common gateway'
     if not all(nonblank(evidence.get(key)) for key in ('environment', 'verification', 'document')):
         return 'Supply the handoff document, callable environment and observed call evidence'
     database = Path(store.conn.execute('PRAGMA database_list').fetchone()[2])
-    directory = database.parent.resolve() / 'items' / item['marker']
     document = Path(evidence['document'])
-    expected = directory / f'round-{item["run_round"]}' / 'backend' / 'handoff.md'
     try:
+        expected = item_directory(database, item['marker']) / f'round-{item["run_round"]}' / 'backend' / 'handoff.md'
         if (not document.is_absolute() or document.resolve() != expected or not document.is_file()
                 or not document.read_text(encoding='utf-8-sig').strip()):
             return f'Provide the current handoff document at {expected}'
@@ -473,7 +503,11 @@ def validate_success(store, item, stage, evidence, *, task_blockers=None):
     if stage == DEPLOY_STAGE:
         return deployment_evidence_error(store, item, evidence)
     if stage == FRONTEND_DEPLOY_STAGE:
-        settings = frontend_release_config(snapshot(item))
+        from project_delivery import uses_project_delivery
+
+        config = snapshot(item)
+        project = uses_project_delivery(config)
+        settings = frontend_release_config(config)
         merged = (stage_evidence(store, item, 'frontend.integration') or {}).get('merged_versions')
         if not push_covers(store, item, 'frontend.push', merged or {}):
             return '缺少前端 Git 远端核验成功回执'
@@ -486,17 +520,30 @@ def validate_success(store, item, stage, evidence, *, task_blockers=None):
                 or not all(isinstance(sha, str) and COMMIT.fullmatch(sha) for sha in remote.values())
                 or not isinstance(image, str) or not TAG.fullmatch(image)
                 or image.rsplit(':', 1)[0] != repository
-                or not image.endswith('-' + frontend_toolchain(settings)['profile'])
+                or not (re.fullmatch(r'zt-[0-9a-f]{32}', image.rsplit(':', 1)[1]) if project
+                        else image.endswith('-' + frontend_toolchain(settings)['profile']))
                 or evidence.get('status') != 'published'
                 or not all(isinstance(digest, str) and DIGEST.fullmatch(digest) for digest in digests)):
-            return '前端镜像发布需要逐仓版本、停服及 Harbor 摘要回执'
+            return '前端镜像发布需要逐仓版本、停服及镜像摘要回执'
         base = evidence.get('base_image')
+        if uses_project_publication(config):
+            if not project_publication_matches(evidence, settings.get('project_release')):
+                return '前端项目发布需要匹配锁定镜像及所选目标的推送和部署读回'
+            if settings.get('base_image_source') == 'deployment':
+                if (not isinstance(base, str) or not base.startswith(repository + '@')
+                        or not DIGEST.fullmatch(base.split('@', 1)[1])):
+                    return '前端项目发布需要当前部署底图的不可变摘要'
+            elif base != settings.get('base_image'):
+                return '前端项目发布需要匹配的底图摘要'
+            return None
         target = settings.get('rancher')
         if target:
             rollout = evidence.get('rancher')
-            if (not isinstance(base, str) or not base.startswith(repository + '@')
-                    or not DIGEST.fullmatch(base.split('@', 1)[1])
-                    or not isinstance(rollout, dict) or rollout.get('target') != target
+            matches_configured_base = project and settings.get('base_image_source') != 'deployment'
+            matches_base = (base == settings.get('base_image') if matches_configured_base else
+                            isinstance(base, str) and base.startswith(repository + '@')
+                            and DIGEST.fullmatch(base.split('@', 1)[1]))
+            if (not matches_base or not isinstance(rollout, dict) or rollout.get('target') != target
                     or not rollout_matches(target, rollout.get('pod_verification'), repository + '@' + digests[0])):
                 return '前端镜像发布需要当前基线及 Rancher 新 Pod 核验'
         elif base != settings.get('base_image'):
@@ -585,17 +632,20 @@ def delivery_summary(route, stages):
         for key, receipt in sorted(evidence.get('services', {}).items()):
             if receipt.get('status') == 'deployed':
                 target = receipt['target']
-                facts.append(f'{key} 已部署到 {target["namespace"]}/{target["deployment"]} '
+                name = target_key(target) if target.get('project_release') else f'{target["namespace"]}/{target["deployment"]}'
+                facts.append(f'{key} 已部署到 {name} '
                              f'{receipt["image"].rsplit(":", 1)[0]}@{receipt["digest"]}')
     frontend = stages.get(FRONTEND_DEPLOY_STAGE)
     if frontend:
         evidence = frontend.get('evidence') or {}
         if frontend['outcome'] == 'success':
-            facts.append(f'前端镜像已推送 Harbor {evidence["image"]}（{evidence["digest"]}）')
+            facts.append(f'前端镜像已推送 {evidence["image"]}（{evidence["digest"]}）')
             if rollout := evidence.get('rancher'):
                 target = rollout['target']
                 ready = rollout['pod_verification']['ready_replicas']
                 facts.append(f'前端已在 Rancher 更新 {target["namespace"]}/{target["deployment"]}，{ready} 个 Pod 已就绪')
+            elif deployment := evidence.get('deployment'):
+                facts.append(f'前端已更新项目部署目标 {deployment["target_id"]}')
         elif frontend['outcome'] == 'skipped':
             facts.append('前端镜像发布已跳过，待验证')
         else:

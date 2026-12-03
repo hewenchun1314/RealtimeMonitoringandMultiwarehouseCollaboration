@@ -11,6 +11,7 @@ import sys
 from backend_deploy_runner import deployment_action, record_finish, recover_stage
 from branch_check import is_repo_root
 from frontend_release import DeploymentError, synchronize_branch
+from ledger import item_directory
 from stage_runner import run_stage, write_json
 
 
@@ -48,7 +49,7 @@ def run_git_delivery(marker, database, config_path, project_root, *, recover=Fal
         return claim
     attempt_id = claim['attempt_id']
     deadline = datetime.fromisoformat(claim['deadline_at'])
-    attempts = database.parent / 'items' / marker / 'git-delivery' / 'attempts'
+    attempts = item_directory(database, marker) / 'git-delivery' / 'attempts'
     folder = attempts / attempt_id
     folder.mkdir(parents=True, exist_ok=True)
     # A repair can revisit the same attempt ID in other controlled phases.

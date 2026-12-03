@@ -13,6 +13,7 @@ from desktop_runtime import runtime_check
 from frontend_delivery import acquire_slot, delivery_stage, release_slot
 from ledger import STAGES, STAGE_NAMES, encode, item_identity, message, require_text, stamp
 from material_sync import requirement_checkout, verify_requirement_intent
+from project_delivery import uses_project_delivery
 from route_evidence import (agentlimb_receipt_error, delivery_summary, host_e2e_blocker_error,
                             validate_partial_merge, validate_success)
 from route_execution import (blocked_tasks, bug_intake_route, get_split, is_routed, is_streamlined_bug,
@@ -179,7 +180,8 @@ def phase_context(store, item, phase, config_directory):
             attempt_id = active_attempt(store, item)['attempt_id']
             context['host_e2e'] = {'versions': merged.get('merged_versions', {}),
                                    'request': f'frontend/e2e-{attempt_id}/host-request.json'}
-            if snapshot(item).get('e2e_attestation') == 'launch':
+            config = snapshot(item)
+            if uses_project_delivery(config) or config.get('e2e_attestation') == 'launch':
                 context['host_e2e']['attestation'] = 'launch'
         elif stage.startswith('frontend.'):
             current = merged.get('merged_versions', {})
@@ -496,7 +498,8 @@ def attempt_finish(store, item, data, branches_verified=False, config_directory=
         if reason:
             return message('evidence_required', reason=reason)
     if (stage == 'frontend.e2e' and phase == 'verify' and (finished or repair_required)
-            and ('agentlimb' in config.get('e2e', {}) or config.get('e2e', {}).get('runner') == 'playwright')):
+            and (uses_project_delivery(config)
+                 or 'agentlimb' in config.get('e2e', {}) or config.get('e2e', {}).get('runner') == 'playwright')):
         expected = 'passed' if finished else 'failed'
         reason = agentlimb_receipt_error(store, item, attempt_id, evidence, expected, config_directory)
         if reason:

@@ -13,6 +13,8 @@ import tempfile
 from runtime_paths import LOCAL_DIRECTORY
 from backend_deploy import DeploymentError, Kubernetes, command, remote_image, required_digest
 from deploy_state import COMMIT, LEGACY_FRONTEND_TOOLCHAIN, TAG, frontend_toolchain
+from project_image import (authorize_publish, build_project_archive, committed_tree, project_tag,
+                           relative_parts, remaining_build_time)
 from rancher_mcp import RancherMcpError, current_image, update_and_verify
 from stage_runner import write_json
 
@@ -152,9 +154,30 @@ def archive_config(archive):
     return 'sha256:' + sha256(config).hexdigest()
 
 
+def project_frontend_archive(request, folder, image, evidence):
+    source = folder / 'source'
+    settings = request['settings']
+    applications = {}
+    for key, app in sorted(request['applications'].items(), key=lambda pair: pair[1]['path'] != '.'):
+        location = source if app['path'] == '.' else source.joinpath(*relative_parts(app['path']))
+        committed_tree(app['repository'], app['sha'], location, command)
+        applications[key] = {'sha': app['sha'], 'path': app['path']}
+    data = {'operation': 'frontend_image', 'marker': request['marker'], 'attempt_id': request['attempt_id'],
+            'source_root': str(source), 'platform': settings['platform'], 'image_tag': image,
+            'versions': {key: app['sha'] for key, app in applications.items()}, 'applications': applications}
+    if base := project_base(request):
+        data['base_image'] = base
+    return build_project_archive(request['project_entry'], data, folder / 'output',
+                                 timeout=remaining_build_time(request), evidence_directory=evidence)
+
+
 def tag_for(request):
     settings = request['settings']
     versions = {key: app['sha'] for key, app in request['applications'].items()}
+    if 'project_entry' in request:
+        return project_tag(settings['image_repository'], request['project_entry'], settings['platform'], versions,
+                           base=project_base(request),
+                           paths={key: app['path'] for key, app in request['applications'].items()})
     source = [request['marker'], settings['base_image'], settings['platform'], versions]
     fingerprint = sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()[:24]
     return f'{settings["image_repository"]}:{fingerprint}-{frontend_toolchain(settings)["profile"]}'
@@ -179,22 +202,98 @@ def release_base(settings, saved, kube=None):
     return repo + '@' + current['digest'], before
 
 
+def project_base(request):
+    settings = request['settings']
+    return request.get('resolved_base_image', settings.get('base_image'))
+
+
+def with_project_base(request, base):
+    settings = request['settings']
+    if settings.get('base_image_source') == 'deployment':
+        if not isinstance(base, str) or not base.startswith(settings['image_repository'] + '@'):
+            raise DeploymentError('Deployment overlay base must be a digest in the approved image repository')
+        required_digest(base.partition('@')[2])
+        return {**request, 'resolved_base_image': base}
+    if base != settings.get('base_image'):
+        raise DeploymentError('Image build base differs from the project authorization')
+    return request
+
+
+def read_overlay_base(request):
+    settings = request['settings']
+    target = settings['rancher']
+    kube = Kubernetes(target) if target.get('kube_server') else None
+    base, previous = release_base(settings, {}, kube)
+    return {'resolved_base_image': base, 'expected_previous_image': previous,
+            **({'deployment_uid': kube.uid} if kube else {})}
+
+
+def publish_through_project(request, journal, versions):
+    from project_publication import run_publication
+
+    settings = request['settings']
+    image = tag_for(request)
+    if request.get('expected_image_tag') != image:
+        raise DeploymentError('Project build tag does not match the acquired release lock')
+    base = project_base(request)
+    with_project_base(request, base)
+    if settings.get('base_image_source') == 'deployment' and (
+            not request.get('resolved_base_image') or not request.get('expected_previous_image')):
+        raise DeploymentError('Deployment overlay requires the pinned prior image and rollout baseline')
+    remote_versions = {
+        key: synchronize_branch(Path(app['repository']), app['branch'], app['sha'], allow_push=False)
+        for key, app in sorted(request['applications'].items())
+    }
+
+    def build(folder):
+        if settings.get('image_mode') == 'reuse':
+            raise DeploymentError('复用模式需要本单已有可核验的镜像构建回执')
+        evidence = journal.parent / 'attempts' / request['attempt_id'] / 'project-build' / folder.name
+        return project_frontend_archive(request, folder, image, evidence)
+
+    return run_publication(request, journal, image=image, versions=versions, platform=settings['platform'],
+                           build=build, facts={'remote_versions': remote_versions, 'base_image': base})
+
+
 def publish(request, journal):
     settings = request['settings']
     versions = {key: app['sha'] for key, app in request['applications'].items()}
+    if 'project_push_entry' in request:
+        return publish_through_project(request, journal, versions)
     try:
         saved = json.loads(journal.read_text(encoding='utf-8'))
     except FileNotFoundError:
         saved = {}
     target = settings.get('rancher', {})
     kube = Kubernetes(target) if target.get('kube_server') else None
-    if kube and saved:
-        kube.uid = saved['deployment_uid']
-        kube.preflight()
-    base_image, previous_image = release_base(settings, saved, kube)
-    settings = {**settings, 'base_image': base_image}
-    request = {**request, 'settings': settings}
-    image = tag_for(request)
+    project = 'project_entry' in request
+    if project:
+        image = tag_for(request)
+        if request.get('expected_image_tag') != image:
+            raise DeploymentError('Project build tag does not match the acquired release lock')
+        base_image = project_base(request)
+        with_project_base(request, base_image)
+        previous_image = saved.get('expected_previous_image', request.get('expected_previous_image'))
+        if settings.get('base_image_source') == 'deployment' and (
+                not request.get('resolved_base_image') or not previous_image):
+            raise DeploymentError('Deployment overlay requires the pinned prior image and rollout baseline')
+        authorize_publish(request, image)
+        if kube:
+            kube.uid = saved.get('deployment_uid', request.get('deployment_uid'))
+            current = kube.preflight()
+            if not previous_image:
+                previous_image = current
+        elif target and not previous_image:
+            probe = settings['image_repository'] + '@sha256:' + sha256(image.encode()).hexdigest()
+            previous_image = current_image(target, probe)
+    else:
+        if kube and saved:
+            kube.uid = saved['deployment_uid']
+            kube.preflight()
+        base_image, previous_image = release_base(settings, saved, kube)
+        settings = {**settings, 'base_image': base_image}
+        request = {**request, 'settings': settings}
+        image = tag_for(request)
     if saved and (saved.get('image') != image or saved.get('versions') != versions):
         raise DeploymentError('Existing release receipt does not match the requested image or versions')
     expected = saved.get('config_digest')
@@ -208,11 +307,12 @@ def publish(request, journal):
             result[key] = saved[key]
     if expected:
         result['config_digest'] = required_digest(expected)
-    verify_toolchain(request)
+    if not project:
+        verify_toolchain(request)
     for key, app in sorted(request['applications'].items()):
         try:
             args = (Path(app['repository']), app['branch'], app['sha'])
-            if request.get('git_push_verified'):
+            if project or request.get('git_push_verified'):
                 result['remote_versions'][key] = synchronize_branch(*args, allow_push=False)
             else:
                 result['remote_versions'][key] = synchronize_branch(*args)
@@ -221,14 +321,22 @@ def publish(request, journal):
         write_json(journal, result)
     write_json(journal, result)
     observed = remote_image(image, settings['platform'])
-    if observed and observed['config_digest'] != expected:
+    if observed and (not project or expected is not None) and observed['config_digest'] != expected:
         raise DeploymentError('Harbor tag points to an unverified image')
-    if not observed:
+    if not observed or project and expected is None:
         if settings.get('image_mode', 'build') == 'reuse':
             raise DeploymentError('复用模式需要本单已有可核验的 Harbor 镜像回执')
         with tempfile.TemporaryDirectory(prefix='ztfe-') as directory:
-            archive = build_archive(request, Path(directory))
-            expected = archive_config(archive)
+            if project:
+                folder = Path(directory).resolve(strict=True)
+                evidence = journal.parent / 'attempts' / request['attempt_id'] / 'project-build' / folder.name
+                archive, rebuilt = project_frontend_archive(request, folder, image, evidence)
+                if expected is not None and expected != rebuilt:
+                    raise DeploymentError('Rebuilt image breaks the prior publication identity')
+                expected = rebuilt
+            else:
+                archive = build_archive(request, Path(directory))
+                expected = archive_config(archive)
             command('docker', 'load', '--input', str(archive))
             loaded = command('docker', 'image', 'inspect', '--format', '{{.Id}} {{.Os}}/{{.Architecture}}',
                              expected).stdout.split()
@@ -237,8 +345,12 @@ def publish(request, journal):
             command('docker', 'tag', expected, image)
             result['config_digest'] = expected
             write_json(journal, result)
-            command('docker', 'push', image)
-            observed = remote_image(image, settings['platform'])
+            if project and not observed:
+                observed = remote_image(image, settings['platform'])
+            if not observed:
+                authorize_publish(request, image)
+                command('docker', 'push', image)
+                observed = remote_image(image, settings['platform'])
     if not observed or observed['config_digest'] != expected:
         raise DeploymentError('Harbor did not confirm the frontend image contents')
     if saved.get('digest', observed['digest']) != observed['digest']:
@@ -246,6 +358,7 @@ def publish(request, journal):
     result.update(status='published', digest=observed['digest'])
     write_json(journal, result)
     if target := settings.get('rancher'):
+        authorize_publish(request, image)
         ref = settings['image_repository'] + '@' + observed['digest']
 
         def record(**fields):
@@ -272,7 +385,8 @@ def main():
     os.environ.update(GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never')
     try:
         publish(json.loads(args.request.read_text(encoding='utf-8')), args.journal)
-    except (DeploymentError, RancherMcpError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as error:
+    except (DeploymentError, RancherMcpError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
+            tarfile.TarError) as error:
         print(f'前端镜像发布失败：{error}', flush=True)
         return 1
     return 0

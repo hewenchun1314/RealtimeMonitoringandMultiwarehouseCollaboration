@@ -29,6 +29,29 @@ python .agents/skills/zentao-autodelivery/scripts/monitor.py --watch
 
 同一项目的一组监测和执行进程使用同一台宿主及本地文件系统，便于恢复原 Codex 会话、仓库状态和进程。SQLite 领取事务与按工单、仓库和浏览器资源的锁允许独立工单并发。结果不明时先核对原版本、操作标识和进程结果，再决定是否续办。
 
+新入账工单使用无项目名前缀的摘要编号。既有编号仍可从原目录、会话和回执恢复。升级监测器和工单执行器后再启动新一轮扫描。
+
+## 接入项目交付入口
+
+`agents_v1` 根据工单选仓结果读取项目 `AGENTS.md`。独立前端把唯一应用的 `repository` 配成 `.`，在其仓库根声明入口。微前端可登记一个提供公共入口的基座。后端服务在自己的仓库根声明镜像入口。只需声明项目已启用的阶段。
+
+```zentao-delivery
+{
+  "frontend_e2e": ["python", "scripts/zentao-e2e.py"],
+  "frontend_image": ["python", "scripts/zentao-image.py"]
+}
+```
+
+宿主用独立账本验证后，可在项目配置中为新领工单设置 `runtime.project_delivery_mode` 为 `agents_v1`。一并设置以下授权项。
+
+- `runtime.project_delivery_sources` 把仓库键映射到可信 Git 提交，例如 `frontend:web` 和 `backend:smart-geo`。提交包含 `AGENTS.md` 和入口脚本。多仓前端可通过 `runtime.project_delivery_frontend` 指定已授权的公共入口仓库。
+- `runtime.project_delivery_executor` 是宿主授权的隔离执行器命令数组，首项为绝对路径。仓库内置 `project_delivery_container.py` 可在已安装的固定摘要镜像中执行入口。E2E 配置脚本在无网络容器运行。镜像构建使用专用 Docker 网络和独立构建引擎，镜像内需包含项目用到的构建工具。
+- `runtime.project_delivery_tools` 可按入口仓库登记仓外工具。每个工具提供 `directory` 与 `files`，其中 `files` 为相对文件路径和 SHA-256 的映射。宿主核验文件内容后提供给脚本。
+
+启用前端 E2E 时配置 `e2e.after_integration: true`，并用 `runtime.project_delivery_e2e_executor` 登记受限的被测服务启动器。将宿主的 `ZENTAO_PLAYWRIGHT_MODULE` 指向可信 Playwright 安装。项目入口提供启动、页面和适用的登录流程。只构建单应用镜像的项目可使用自己的 Dockerfile。海能发整包覆盖构建应设置 `development.frontend_bundle.deployment.base_image_source: deployment`，用当前目标镜像作为底图。
+
+使用项目发布入口时，为新单设置 `runtime.project_release_mode: project`，再登记 `runtime.project_publish_executor` 和适用的 `runtime.project_deploy_executor`。项目在 `AGENTS.md` 声明推送及部署脚本，宿主负责授权、调度和分步回执。保留已有路径的配置，直至相应在途工单收尾。[项目交付入口参考](.agents/skills/zentao-autodelivery/references/project-delivery.md)
+
 ## 验证
 
 Windows、macOS 和 Linux 使用相同的离线验收入口，需要 Node.js、npm、Python 和 Git。将以下命令中的 `python` 替换为本机 Python 3.11+ 的命令即可。测试使用临时账本、测试仓库、模拟禅道和发布回执。
