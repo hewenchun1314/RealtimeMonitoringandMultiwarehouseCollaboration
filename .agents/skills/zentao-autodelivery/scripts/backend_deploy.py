@@ -10,7 +10,7 @@ import re
 from shutil import copy2, which
 import subprocess
 import tarfile
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 from deploy_state import backend_packaging
 from project_image import (authorize_publish, build_project_archive, committed_tree, project_tag,
                            relative_parts, remaining_build_time)
-from runtime_paths import LOCAL_DIRECTORY
+from runtime_paths import LOCAL_DIRECTORY, read_credentials
 from service_runtime import command_args
 
 
@@ -263,20 +263,41 @@ class Kubernetes:
     def __init__(self, target):
         self.context = target['kube_context']
         self.connection = []
+        self.kubeconfig = None
         if server := target.get('kube_server'):
-            config = LOCAL_DIRECTORY / 'rancher-kubeconfig.yaml'
-            if not config.is_file():
-                raise DeploymentError('Missing .local/rancher-kubeconfig.yaml')
             # Pin the API endpoint even if the local context or default config changes.
-            self.connection = ['--kubeconfig', str(config), '--server', server]
+            self.connection = ['--server', server]
+            try:
+                credentials = read_credentials()
+                if credentials is None:
+                    path = LOCAL_DIRECTORY / 'rancher-kubeconfig.yaml'
+                    if not path.is_file():
+                        raise FileNotFoundError
+                    self.connection += ['--kubeconfig', str(path)]
+                else:
+                    self.kubeconfig = credentials['kubeconfig']
+                    if not isinstance(self.kubeconfig, str) or not self.kubeconfig.strip():
+                        raise ValueError
+            except (OSError, KeyError, ValueError):
+                raise DeploymentError('Check credentials.kubeconfig in the local project configuration') from None
         self.namespace = target['namespace']
         self.name = target['deployment']
         self.container = target['container']
         self.uid = None
 
     def run(self, *args, timeout=90):
-        return command('kubectl', '--context', self.context, '--namespace', self.namespace, *args, *self.connection,
-                       timeout=timeout).stdout
+        argv = ('kubectl', '--context', self.context, '--namespace', self.namespace, *args, *self.connection)
+        if self.kubeconfig is None:
+            return command(*argv, timeout=timeout).stdout
+        temporary = None
+        try:
+            with NamedTemporaryFile(dir=LOCAL_DIRECTORY, suffix='.yaml', delete=False) as output:
+                temporary = Path(output.name)
+                output.write(self.kubeconfig.encode('utf-8'))
+            return command(*argv, '--kubeconfig', str(temporary), timeout=timeout).stdout
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def deployment(self):
         value = json.loads(self.run('get', 'deployment', self.name, '-o', 'json'))
@@ -367,9 +388,13 @@ def verify_http(target, sha):
     if credential:
         if origin.scheme != 'https' or not target.get('http_username'):
             raise DeploymentError('HTTP verification credentials require an HTTPS gateway and username')
-        credentials_file = LOCAL_DIRECTORY / 'backend-credentials.json'
         try:
-            auth = json.loads(credentials_file.read_text(encoding='utf-8-sig'))[credential]
+            credentials = read_credentials()
+            if credentials is None:
+                credentials_file = LOCAL_DIRECTORY / 'backend-credentials.json'
+                auth = json.loads(credentials_file.read_text(encoding='utf-8-sig'))[credential]
+            else:
+                auth = credentials['backend_http'][credential]
             if (auth['base_url'].rstrip('/') != gateway.rstrip('/')
                     or auth['username'] != target['http_username']
                     or not isinstance(auth['password'], str) or not auth['password']):

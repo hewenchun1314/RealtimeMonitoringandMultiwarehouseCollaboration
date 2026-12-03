@@ -92,13 +92,10 @@ class HeadlessMonitorTests(WorkflowFixture):
         base = 'http://127.0.0.1:' + str(server.server_port)
         self.config['zentao'].update(base_url=base, accepted_statuses={'story': ['active'], 'bug': []})
         self.config['runtime'].pop('desktop_project_id')
-        file = self.fixture / '.agents/zentao-project.json'
+        file = self.fixture / '.local/zentao-project.json'
         file.parent.mkdir()
+        self.config['credentials'] = {'zentao': {'username': 'Test-user', 'password': 'fixture-only'}}
         file.write_text(json.dumps(self.config), encoding='utf-8')
-        credentials = self.fixture / '.local/zentao-credentials.json'
-        credentials.parent.mkdir()
-        credentials.write_text(json.dumps({'base_url': base, 'username': 'Test-user', 'password': 'fixture-only'}),
-                               encoding='utf-8')
 
         def invoke(*args):
             env = {**os.environ, 'ZENTAO_DELIVERY_CONFIG': str(file), 'ZENTAO_DELIVERY_DATABASE': str(self.database)}
@@ -120,6 +117,10 @@ class HeadlessMonitorTests(WorkflowFixture):
             self.assertEqual(result['workers'], [])
             self.assertEqual(invoke('--once')['admissions'], [])
         self.assertEqual(invoke('--materials', marker)['materials']['spec'], story['spec'])
+        with closing(sqlite3.connect(self.database)) as conn:
+            snapshot, = conn.execute('SELECT config_snapshot FROM work_items WHERE marker=?', (marker,)).fetchone()
+        self.assertNotIn('credentials', json.loads(snapshot))
+        self.assertNotIn('fixture-only', snapshot)
 
     def test_existing_work_is_serviced_even_when_intake_fails(self):
         config_path = self.fixture / 'config.json'

@@ -72,16 +72,13 @@ class RuntimeTests(unittest.TestCase):
     def test_named_probe_credential_is_bound_to_https_origin_and_account(self):
         target = {'gateway_url': 'https://release.invalid', 'verification_path': '/version',
                   'http_credential_ref': 'release', 'http_username': 'probe'}
-        with tempfile.TemporaryDirectory() as folder, patch.object(backend_deploy, 'LOCAL_DIRECTORY', Path(folder)):
-            secret = {'username': 'probe', 'base_url': 'https://other.invalid', 'password': 'fixture'}
-            config = Path(folder) / 'backend-credentials.json'
-            config.write_text(json.dumps({'release': secret}), encoding='utf-8')
+        secret = {'username': 'probe', 'base_url': 'https://other.invalid', 'password': 'fixture'}
+        with patch.object(backend_deploy, 'read_credentials', return_value={'backend_http': {'release': secret}}):
             with patch.object(backend_deploy, 'HTTPSConnection') as connection:
                 with self.assertRaisesRegex(backend_deploy.DeploymentError, 'credential unavailable'):
                     backend_deploy.verify_http(target, 'a' * 40)
                 connection.assert_not_called()
                 secret['base_url'] = target['gateway_url']
-                config.write_text(json.dumps({'release': secret}), encoding='utf-8')
                 response = connection.return_value.getresponse.return_value
                 response.status = 200
                 response.read.return_value = json.dumps({'git': {'commit': {'id': 'a' * 40}}}).encode()

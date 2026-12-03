@@ -64,7 +64,7 @@
 
 使用前端工作区锁定的 Playwright 版本。Windows 默认用已安装的 Chrome，Linux 和 macOS 默认用 Playwright 管理的 Chromium。在前端工作区执行 `npx playwright install chromium` 安装浏览器。Linux 缺少浏览器系统库时，用 `npx playwright install --with-deps chromium` 补齐。可通过 `ZENTAO_PLAYWRIGHT_CHANNEL` 选择已安装的 Chrome 或其他支持的渠道。
 
-宿主创建独立测试会话，使用项目本地登录文件或复用 `.local/e2e-browser-state.json` 的测试登录状态。失败时可在宿主运行目录查看 `browser-trace.zip`。Trace 从完成登录后开始记录，保留在本机。工单按领取时的配置选择执行器，旧 AgentLimb 回执仍按原格式读取。
+宿主创建独立测试会话，使用本机项目配置的 `credentials.e2e` 或复用 `.local/e2e-browser-state.json` 的测试登录状态。失败时可在宿主运行目录查看 `browser-trace.zip`。Trace 从完成登录后开始记录，保留在本机。工单按领取时的配置选择执行器，旧 AgentLimb 回执仍按原格式读取。
 
 从项目根目录用 `worker.py e2e-preflight` 诊断前端服务、浏览器和登录。
 

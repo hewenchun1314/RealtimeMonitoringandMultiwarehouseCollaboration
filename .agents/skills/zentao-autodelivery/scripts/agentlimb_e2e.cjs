@@ -227,10 +227,15 @@ async function checkPage(browser, options, scenario) {
       }
       if (state.login && state.url === login && !submitted) {
         if (!state.autofilled) {
-          let credentials;
-          try { credentials = JSON.parse(readFileSync(options.loginFile, 'utf8').replace(/^\uFEFF/, '')); }
-          catch { throw new Blocked('waiting-login'); }
-          if (credentials.username !== username || !credentials.password) throw new Blocked('waiting-login');
+          let credentials = options.loginCredentials;
+          try {
+            if (!credentials && options.loginFile) {
+              credentials = JSON.parse(readFileSync(options.loginFile, 'utf8').replace(/^\uFEFF/, ''));
+            }
+          } catch { throw new Blocked('waiting-login'); }
+          if (!credentials || credentials.username !== username || typeof credentials.password !== 'string' || !credentials.password) {
+            throw new Blocked('waiting-login');
+          }
           const filled = await evaluate(`(() => {
             if (location.href !== ${JSON.stringify(login)}) return false;
             const user = composedMatches(${JSON.stringify(selectors.username)})[0];

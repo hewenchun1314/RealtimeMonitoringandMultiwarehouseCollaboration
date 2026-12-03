@@ -302,6 +302,23 @@ class BackendDeployTests(unittest.TestCase):
         self.assertEqual(receipt['stage'], 'deployment_update')
         self.assertEqual(receipt['previous_image'], 'old')
 
+    def test_kubectl_reads_inline_configuration_and_removes_its_temporary_file(self):
+        content = 'kind: Config\n'
+        paths = []
+
+        def run(*args, **kwargs):
+            path = Path(args[args.index('--kubeconfig') + 1])
+            self.assertEqual(path.read_bytes(), content.encode('utf-8'))
+            paths.append(path)
+            return Mock(stdout='fixture')
+
+        target = {**self.request['target'], 'kube_server': 'https://example.invalid'}
+        with (patch.object(deploy, 'read_credentials', return_value={'kubeconfig': content}),
+              patch.object(deploy, 'LOCAL_DIRECTORY', Path(self.request['receipt_path']).parent),
+              patch.object(deploy, 'command', side_effect=run)):
+            self.assertEqual(deploy.Kubernetes(target).run('get', 'deployment'), 'fixture')
+        self.assertFalse(paths[0].exists())
+
     def test_deployment_patch_checks_uid_container_and_current_image(self):
         kubernetes = deploy.Kubernetes(self.request['target'])
         metadata = {'uid': 'deployment-uid'}

@@ -335,6 +335,18 @@ class PreflightStartupTests(unittest.TestCase):
         self.assertEqual(result['status'], 'blocked')
         self.assertEqual(result['reason'], 'backend-version-changed-during-acceptance')
 
+    def test_browser_receives_only_its_login_from_the_project_configuration(self):
+        login = {'username': 'tester', 'password': 'browser-fixture'}
+        secrets = {'e2e': login, 'zentao': {'password': 'other-fixture'}}
+        options = {'username': 'tester', 'loginFile': 'old-file.json', 'runner': 'playwright'}
+        with (patch.object(e2e, 'read_credentials', return_value=secrets),
+              patch.object(e2e.subprocess, 'run', return_value=Mock(stdout=b'{"status":"passed"}')) as browser):
+            self.assertEqual(e2e.browser_result(options, argparse.Namespace(scenario=None)), {'status': 'passed'})
+        supplied = json.loads(browser.call_args.kwargs['input'])
+        self.assertEqual(supplied['loginCredentials'], login)
+        self.assertNotIn('loginFile', supplied)
+        self.assertNotIn('other-fixture', str(browser.call_args))
+
     def test_deployed_acceptance_uses_only_the_current_ledger_handoff(self):
         options = e2e.browser_options(self.config, self.args)
         options['resources'] = [{'app': 'shell'}]

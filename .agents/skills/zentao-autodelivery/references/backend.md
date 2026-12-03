@@ -25,8 +25,8 @@ python -B .agents/skills/zentao-autodelivery/scripts/service_runtime.py check --
 
 工单启动器从账本接手于 `backend.deploy` 的工单，核对当前授权和领取快照，用合回 SHA 构建并推送 Harbor。按镜像标签和工作负载互斥，镜像标签冲突时保留证据。
 
-- 当前 Smart-Geo 和前端发布器用本机 `kubectl`、项目的 `.local/rancher-kubeconfig.yaml` 以及配置中的 `kube_context`、`kube_server` 直连 Rancher。更新前核对原镜像和容器，发布后核对 Deployment 版本、当前 ReplicaSet 和就绪 Pod 的镜像摘要。Smart-Geo 还须从 `health_url` 读到服务健康。
-- kubeconfig 路线填写 `kube_context` 和 `verification_path`，核对实际 Pod 镜像 ID 和 HTTP 版本字段，默认读取 `git.commit.id`。需要认证的版本探针使用 HTTPS。将 `http_credential_ref` 配成 `.local/backend-credentials.json` 中的一项名称。该项填写与目标一致的 `base_url`、`username` 及明文 `password`，`http_username` 应与本地账号一致。
+- 当前 Smart-Geo 和前端发布器用本机 `kubectl`、本机项目配置中的 `credentials.kubeconfig`、`kube_context` 和 `kube_server` 直连 Rancher。更新前核对原镜像和容器，发布后核对 Deployment 版本、当前 ReplicaSet 和就绪 Pod 的镜像摘要。Smart-Geo 还须从 `health_url` 读到服务健康。
+- kubeconfig 路线填写 `kube_context` 和 `verification_path`，核对实际 Pod 镜像 ID 和 HTTP 版本字段，默认读取 `git.commit.id`。需要认证的版本探针使用 HTTPS。将 `http_credential_ref` 配成本机项目配置 `credentials.backend_http` 中的一项名称。该项填写与目标一致的 `base_url`、`username` 和 `password`，`http_username` 应与本地账号一致。
 
 部署失败登记「待验证」。镜像已推送或 Deployment 已更新时，原尝试证据供重试对账。
 

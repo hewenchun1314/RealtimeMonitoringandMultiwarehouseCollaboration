@@ -49,6 +49,17 @@ class DingTalkNotificationTests(WorkflowFixture):
         with closing(sqlite3.connect(self.database)) as conn:
             self.assertEqual(conn.execute('SELECT state FROM work_items WHERE item_id=2').fetchone(), ('running',))
 
+    def test_drain_reads_dingtalk_credentials_from_the_project_configuration(self):
+        from dingtalk_notify import drain
+
+        url = 'https://oapi.dingtalk.com/robot/send?access_token=fixture_token_not_a_real_secret'
+        secret = 'SECfixture_secret_not_real'
+        self.config['credentials'] = {'dingtalk': {'webhook': url, 'signing_secret': secret}}
+        self.start()
+        with patch('dingtalk_notify.send_message', return_value='sent') as sender:
+            self.assertEqual(drain(self.database, self.config, now=self.time)['processed'], {'sent': 1})
+        self.assertEqual(sender.call_args.args[:2], (url, secret))
+
     def test_unknown_receipt_is_preserved_without_replay(self):
         from dingtalk_notify import drain
 

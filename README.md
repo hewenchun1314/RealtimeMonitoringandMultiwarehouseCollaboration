@@ -6,8 +6,8 @@
 
 从仓库根目录运行。需要 Python 3.11+、Git、已登录的 Codex CLI，以及工单所涉及的仓库和工具。前端验收需要前端工作区的 Playwright 依赖、本机测试浏览器和本地测试登录配置，发布需要可访问的镜像仓库和部署环境。
 
-1. 核对 [.agents/zentao-project.json](.agents/zentao-project.json) 的实例、项目/产品、接单账号、仓库和目标环境。实例地址应能从当前宿主访问。
-2. 在 `.local/zentao-credentials.json` 写入 `{"base_url":"与项目配置相同的地址","username":"禅道账号","password":"禅道密码"}`。此本地文件由当前宿主读取。启用钉钉时，可运行 `python .agents/skills/zentao-autodelivery/scripts/dingtalk_notify.py configure`，凭据保存在 `.local/dingtalk-credentials.json`。
+1. 将 [.agents/zentao-project.json](.agents/zentao-project.json) 作为底稿复制到 `.local/zentao-project.json`。在本机文件中核对禅道地址、项目/产品、接单账号、仓库和目标环境。监测脚本优先读取本机文件，显式设置 `ZENTAO_DELIVERY_CONFIG` 时使用指定文件。
+2. 在本机配置的 `credentials` 下填写 `zentao`（`username`、`password`）。网页测试登录用 `e2e`（`username`、`password`），钉钉通知用 `dingtalk`（`webhook`、`signing_secret`），`kubectl` 部署用 `kubeconfig`（原 YAML 文本）。后端版本探针可在 `backend_http` 下按 `http_credential_ref` 保存 `base_url`、`username`、`password`。认证 Rancher MCP 用 `rancher_mcp`，键与目标配置的 `mcp_bearer_token_env` 对应。只填已使用的凭据。项目本机文件由 Git 忽略，工单账本快照排除整个 `credentials` 段。
 3. 需要诊断 Codex 环境时运行 `python .agents/skills/zentao-autodelivery/scripts/worker.py probe`。可通过项目配置 `runtime.codex_cli` 指定可执行文件。
 4. 运行以下命令启动持续监测。一次扫描、派单及回写使用 `--once`。仅扫描入队可省略参数。持续监测可在 Codex 桌面关闭后运行。
 
@@ -25,7 +25,7 @@ python .agents/skills/zentao-autodelivery/scripts/monitor.py --watch
 
 ## 运行记录
 
-新账本位于 `.local/zentao-delivery-v2/workflow.sqlite3`，进度页为同目录下的 `status.html`。每单的证据和派发日志保存在 `items/<marker>/`。新入口从空账本建基线，历史目录可独立保留。拆分项只在本地登记。禅道账号、钉钉密钥和部署验证凭据保留在本地配置文件中。
+新账本位于 `.local/zentao-delivery-v2/workflow.sqlite3`，进度页为同目录下的 `status.html`。每单的证据和派发日志保存在 `items/<marker>/`。新入口从空账本建基线，历史目录可独立保留。拆分项只在本地登记。换机时使用本机配置中实际可访问的禅道地址，并配好定时任务所需的宿主环境。
 
 同一项目的一组监测和执行进程使用同一台宿主及本地文件系统，便于恢复原 Codex 会话、仓库状态和进程。SQLite 领取事务与按工单、仓库和浏览器资源的锁允许独立工单并发。结果不明时先核对原版本、操作标识和进程结果，再决定是否续办。
 

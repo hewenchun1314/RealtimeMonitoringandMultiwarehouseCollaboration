@@ -21,7 +21,7 @@ from portable_lock import file_lock
 from browser_profile import browser_config, browser_runner
 from project_delivery import executor_command, uses_project_delivery
 from project_e2e import project_e2e_profile, project_resource_evidence, verified_project_listeners
-from runtime_paths import CONFIG_PATH, DATABASE_PATH, LOCAL_DIRECTORY, PROJECT_ROOT
+from runtime_paths import CONFIG_PATH, DATABASE_PATH, LOCAL_DIRECTORY, PROJECT_ROOT, read_credentials
 from service_runtime import command_args, resolve_command
 from merged_e2e_sources import RuntimeSourcesChanged, merged_workspace, prepare_committed_sources, verify_runtime_sources
 
@@ -535,6 +535,16 @@ def launch_frontend(argv, workspace, output, start_options):
 def browser_result(options, args):
     script = 'playwright_e2e.cjs' if options.get('runner') == 'playwright' else 'agentlimb_e2e.cjs'
     command = ['node', str(Path(__file__).with_name(script))]
+    if 'loginFile' in options:
+        try:
+            credentials = read_credentials(CONFIG_PATH)
+        except (OSError, ValueError):
+            return {'status': 'blocked', 'stage': 'login-configuration'}
+        if credentials is not None:
+            options = {key: value for key, value in options.items() if key != 'loginFile'}
+            login = credentials.get('e2e')
+            if isinstance(login, dict) and login.get('username') == options.get('username'):
+                options['loginCredentials'] = {'username': login.get('username'), 'password': login.get('password')}
     environment = None
     if options.get('projectDelivery'):
         # Playwright launches its own temporary Chrome profile. Keep host browser

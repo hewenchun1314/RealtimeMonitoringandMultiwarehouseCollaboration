@@ -169,7 +169,8 @@ def reserve(store, data):
         store.conn.execute('INSERT OR REPLACE INTO intake_materials(item_seq,materials) VALUES (?,?)',
                            (head['seq'], encode(require_mapping(data['materials'], 'materials'))))
     # Keep configuration for the original admission across retries and recovery rounds.
-    snapshot = head['config_snapshot'] or encode({**store.config, 'workflow_version': 2})
+    project_settings = {key: value for key, value in store.config.items() if key != 'credentials'}
+    snapshot = head['config_snapshot'] or encode({**project_settings, 'workflow_version': 2})
     state = 'bound' if head['chat_id'] else 'reserved'
     store.update_item(head, request_id=request_id, state=state, assigned_to=assigned, source_status=status,
                       observed_at=check_time, desktop_project_id=desktop_project, config_snapshot=snapshot)

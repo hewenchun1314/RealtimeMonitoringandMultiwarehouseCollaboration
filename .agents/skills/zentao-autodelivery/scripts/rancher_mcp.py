@@ -7,6 +7,8 @@ import re
 import time
 from urllib.parse import urlsplit
 
+from runtime_paths import read_credentials
+
 
 PROTOCOL_VERSION = '2025-03-26'
 MAX_RESPONSE = 512 * 1024
@@ -33,8 +35,13 @@ class McpClient:
         self.headers = {'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
         self.sequence = 0
         if bearer_env:
-            token = os.environ.get(bearer_env)
-            if self.url.scheme != 'https' or not token:
+            try:
+                credentials = read_credentials()
+                token = (os.environ.get(bearer_env) if credentials is None
+                         else credentials.get('rancher_mcp', {}).get(bearer_env))
+            except (OSError, ValueError, AttributeError):
+                raise RancherMcpError('Check credentials.rancher_mcp in the local project configuration') from None
+            if self.url.scheme != 'https' or not isinstance(token, str) or not token:
                 raise RancherMcpError('Rancher MCP bearer authentication requires HTTPS and a configured token')
             self.headers['Authorization'] = 'Bearer ' + token
         self.initialized = False

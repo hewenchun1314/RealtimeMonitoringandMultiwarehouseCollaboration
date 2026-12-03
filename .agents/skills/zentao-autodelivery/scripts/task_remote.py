@@ -9,7 +9,7 @@ from urllib.request import HTTPRedirectHandler, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'zentao-dev-task-flow' / 'scripts'))
 from zentao_dev_task import ZenTaoError, ZenTaoSession
-from runtime_paths import LOCAL_DIRECTORY
+from runtime_paths import LOCAL_DIRECTORY, private_credentials
 
 CREDENTIAL_PATH = LOCAL_DIRECTORY / "zentao-credentials.json"
 
@@ -54,24 +54,27 @@ def _read(method):
     return invoke
 
 
-def _credentials(cfg):
+def _credentials(cfg, config=None):
     try:
-        record = json.loads(CREDENTIAL_PATH.read_text(encoding='utf-8-sig'))
-        if (not isinstance(record, dict) or not isinstance(record.get('base_url'), str)
-                or record['base_url'].rstrip('/') != cfg['base_url'].rstrip('/')):
-            raise ValueError
+        credentials = private_credentials(config or {})
+        if credentials is None:
+            record = json.loads(CREDENTIAL_PATH.read_text(encoding='utf-8-sig'))
+            if record['base_url'].rstrip('/') != cfg['base_url'].rstrip('/'):
+                raise ValueError
+        else:
+            record = credentials['zentao']
         username, password = record['username'], record['password']
         if not isinstance(username, str) or not username.strip() or not isinstance(password, str) or not password:
             raise ValueError
         return username, password
-    except (ValueError, KeyError, OSError):
-        raise RemoteRejected('Check base_url, username and password in .local/zentao-credentials.json') from None
+    except (ValueError, KeyError, OSError, AttributeError, TypeError):
+        raise RemoteRejected('Check the ZenTao URL and login under credentials.zentao in the project configuration') from None
 
 
 @_read
-def get_remote(config_snapshot):
-    cfg = config_snapshot['zentao']
+def get_remote(config):
+    cfg = config['zentao']
     session = _TaskSession(cfg['base_url'])
-    username, password = _credentials(cfg)
+    username, password = _credentials(cfg, config)
     session.login(username, password)
     return SimpleNamespace(session=session, account=username)

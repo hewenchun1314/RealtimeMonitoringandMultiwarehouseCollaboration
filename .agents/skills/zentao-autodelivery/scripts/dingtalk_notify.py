@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ledger import stamp, transaction
-from runtime_paths import CONFIG_PATH as CONFIG, DATABASE_PATH as DATABASE, LOCAL_DIRECTORY
+from runtime_paths import CONFIG_PATH as CONFIG, DATABASE_PATH as DATABASE, LOCAL_DIRECTORY, private_credentials
 
 
 CONCLUSIONS = {
@@ -105,12 +105,14 @@ def send_message(webhook, signing_secret, body):
     return 'retry' if receipt['errcode'] == 130101 else 'rejected'
 
 
-def credential_path(database):
-    return LOCAL_DIRECTORY / 'dingtalk-credentials.json'
-
-
-def read_credentials(database):
-    record = json.loads(credential_path(database).read_text(encoding='utf-8-sig'))
+def read_credentials(config):
+    credentials = private_credentials(config)
+    if credentials is None:
+        record = json.loads((LOCAL_DIRECTORY / 'dingtalk-credentials.json').read_text(encoding='utf-8-sig'))
+    else:
+        record = credentials.get('dingtalk')
+        if record is None:
+            raise FileNotFoundError('credentials.dingtalk')
     webhook, signing_secret = record['webhook'], record['signing_secret']
     validate_credentials(webhook, signing_secret)
     return webhook, signing_secret
@@ -137,7 +139,7 @@ def drain(database, config, *, now=None, limit=3):
     if not enabled(config) or not database.is_file():
         return {'status': 'idle'}
     try:
-        credentials = read_credentials(database)
+        credentials = read_credentials(config)
     except FileNotFoundError:
         return {'status': 'credentials_missing'}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -186,29 +188,33 @@ def main():
         if not sys.stdin.isatty():
             print('请在本机交互终端运行 configure。', file=sys.stderr)
             return 1
+        if not CONFIG.is_relative_to(LOCAL_DIRECTORY) or not CONFIG.is_file():
+            print('请在 .local/zentao-project.json 中配置 credentials.dingtalk。', file=sys.stderr)
+            return 1
         try:
             webhook = getpass('钉钉 Webhook 地址（隐藏输入）：').strip()
             signing_secret = getpass('钉钉加签密钥（隐藏输入）：').strip()
             validate_credentials(webhook, signing_secret)
-            payload = json.dumps({'webhook': webhook, 'signing_secret': signing_secret}).encode('utf-8')
-            destination = credential_path(DATABASE)
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            config = json.loads(CONFIG.read_text(encoding='utf-8-sig'))
+            config.setdefault('credentials', {})['dingtalk'] = {'webhook': webhook, 'signing_secret': signing_secret}
+            payload = (json.dumps(config, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
             temporary = None
             try:
-                with NamedTemporaryFile(dir=destination.parent, delete=False) as output:
+                with NamedTemporaryFile(dir=CONFIG.parent, delete=False) as output:
                     temporary = Path(output.name)
                     output.write(payload)
-                temporary.replace(destination)
+                temporary.replace(CONFIG)
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
-        except (OSError, ValueError, EOFError, KeyboardInterrupt):
+        except (OSError, ValueError, TypeError, EOFError, KeyboardInterrupt):
             print('凭据配置失败。请检查 Webhook 格式、加签密钥及本机存储权限。', file=sys.stderr)
             return 1
-        print('钉钉凭据已保存到 .local/dingtalk-credentials.json。')
+        print('钉钉凭据已保存到项目本机配置的 credentials.dingtalk。')
         return 0
     try:
-        status = send_message(*read_credentials(DATABASE), '【测试通知】禅道自动接单 · 钉钉渠道连通性测试。')
+        config = json.loads(CONFIG.read_text(encoding='utf-8-sig'))
+        status = send_message(*read_credentials(config), '【测试通知】禅道自动接单 · 钉钉渠道连通性测试。')
     except (OSError, TypeError, ValueError, KeyError, AttributeError):
         status = 'credentials_unavailable'
     print(json.dumps({'status': status}))

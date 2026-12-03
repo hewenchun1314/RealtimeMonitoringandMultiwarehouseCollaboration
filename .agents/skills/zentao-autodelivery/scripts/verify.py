@@ -16,7 +16,8 @@ def main():
         sys.exit('Install Node.js, npm and Git on this test host.')
     print(f'Platform: {platform.system()} {platform.machine()}, Python {platform.python_version()}', flush=True)
     env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONDONTWRITEBYTECODE': '1',
-           'GIT_TERMINAL_PROMPT': '0', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_COUNT': '0'}
+           'GIT_TERMINAL_PROMPT': '0', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_COUNT': '0',
+           'ZENTAO_DELIVERY_CONFIG': str(SKILL.parents[1] / 'zentao-project.json')}
     with TemporaryDirectory() as directory:
         # Native text fixtures use platform line endings. Individual repositories
         # can still override this default when testing exact index/worktree bytes.
