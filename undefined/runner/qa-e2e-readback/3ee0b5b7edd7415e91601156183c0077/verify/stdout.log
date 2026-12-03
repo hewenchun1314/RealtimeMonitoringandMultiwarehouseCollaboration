@@ -1,1 +1,0 @@
-cases [{'name': 'clear-well-selection', 'status': 'passed'}] steps 15 candidate {'cooperation': '4e5cc49888d9c23e910b92864d49b2153a676ff5'} launch_resources [{'app': 'cooperation', 'url': 'http://localhost:5006/cooperation/js/protocolcheck.js'}] cleanup removed trace_present False
