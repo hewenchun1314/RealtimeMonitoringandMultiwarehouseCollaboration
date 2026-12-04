@@ -1,0 +1,2 @@
+# Format: <submodule-path>=<remote-branch>
+srv-workspace=AI-development
