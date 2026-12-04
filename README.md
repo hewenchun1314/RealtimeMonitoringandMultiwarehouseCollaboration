@@ -4,7 +4,7 @@
 
 ## 接手海能发工作区
 
-父仓库用 `.gitmodules` 登记 `srv-workspace` 和 `tet-datapool`。新检出时按需从根目录运行 `git submodule update --init -- srv-workspace tet-datapool`。前端基座 `aggregation-platform-4` 单独检出到同名目录。 [前端仓库](https://cnb.cool/tetlab/internalrd/frontend/micro-app-root/aggregation-platform-4)
+父仓库用 `.gitmodules` 登记 `srv-workspace`。新检出时按需从根目录运行 `git submodule update --init -- srv-workspace`。前端基座 `aggregation-platform-4` 单独检出到同名目录。 [前端仓库](https://cnb.cool/tetlab/internalrd/frontend/micro-app-root/aggregation-platform-4)
 
 通用安装、禅道授权、只读检查和定时任务配置见独立 Skill 的[接入说明](ai-end-to-end-process/zentao-ai-autodelivery/references/setup.md)。本工作区将 Skill 源码检出在 `ai-end-to-end-process/`，已安装的副本也包含接入说明。复用到其他项目时，从 Skill 自带的模板开始。 [独立 Skill 源码仓库](https://cnb.cool/tetlab/internalrd/frontend/front-end-tool/ai-end-to-end-process)
 

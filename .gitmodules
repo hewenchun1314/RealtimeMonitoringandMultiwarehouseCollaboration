@@ -2,7 +2,3 @@
 	path = srv-workspace
 	url = https://cnb.cool/tetlab/hnf-tj/srv-workspace
 	branch = AI-development
-[submodule "tet-datapool"]
-	path = tet-datapool
-	url = https://cnb.cool/tetlab/internalrd/backend/tet-datapool
-	branch = AI-development
